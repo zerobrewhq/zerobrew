@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `zb install --cask <token>` installs supported binary casks using Homebrew-style syntax. The opt-in `brew` entrypoint accepts `brew install --cask`, too. Existing `cask:<token>` and `homebrew/cask/<token>` forms still work, and cask artifact support is unchanged ([#486](https://github.com/zerobrewhq/zerobrew/issues/486))
 - `zb man --out-dir <dir>` writes zerobrew's man pages, generated from its command-line definition: `zb.1` and a `zb-<subcommand>.1` for each subcommand. The installer writes them to `share/man/man1` beside the directory it installs `zb` into, or to `ZEROBREW_MAN_DIR`, so `man zb` works after installing. A failure there is a warning, not a failed install ([#349](https://github.com/zerobrewhq/zerobrew/issues/349), [#466](https://github.com/zerobrewhq/zerobrew/pull/466))
+- `zb install` and `zb upgrade` print each formula's caveats under a `Caveats` heading after the summary, as Homebrew does: how to put a keg-only formula on PATH, where openssl@3 keeps its certificates, how to set up zsh-completions. `zb info` shows them too. Paths in them point into zerobrew's prefix ([#452](https://github.com/zerobrewhq/zerobrew/issues/452))
 
 ### Changed
 - fontconfig's post-install `fc-cache` run is cached between installs, as the CA bundle is. The cache files it writes under `var/cache/fontconfig` are kept, keyed on fontconfig's version, its configuration under `etc/fonts` and the path and modification time of every font directory it scans, and copied back on a hit instead of rescanning every font on the system. A warm install of fontconfig, or of anything that depends on it such as harfbuzz or tesseract, no longer spends about 2.5 seconds on it: the check and copy take about 60 ms on macOS. A configuration the key cannot account for, such as a relative `<dir>`, runs `fc-cache` every time ([#448](https://github.com/zerobrewhq/zerobrew/issues/448), [#491](https://github.com/zerobrewhq/zerobrew/pull/491))
@@ -19,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Running `zb` with no arguments now shows the help when `ZEROBREW_ROOT` or `ZEROBREW_AUTO_INIT` is set, as it is after `zb init`, instead of a missing-subcommand error ([#357](https://github.com/zerobrewhq/zerobrew/issues/357), [#479](https://github.com/zerobrewhq/zerobrew/pull/479))
 - `zb doctor` no longer reports packages built from source as stale store refs that are `not on disk`, and `zb doctor --repair` no longer fails to clear them. A source build goes straight into the Cellar, so it has no store entry to find. Refcount mismatches on source builds are still reported and repaired ([#483](https://github.com/zerobrewhq/zerobrew/issues/483), [#484](https://github.com/zerobrewhq/zerobrew/pull/484))
+- `zb migrate` no longer stops before migrating anything when one installed Homebrew formula has been removed from homebrew-core, such as `python@3.8`. Formulae `brew info` cannot find are skipped and listed, and the rest are migrated ([#502](https://github.com/zerobrewhq/zerobrew/issues/502), [#505](https://github.com/zerobrewhq/zerobrew/pull/505))
 
 ### Security
 - Update `zstd` to 0.14.3, with `zstd-safe` 8.2.0 and `zstd-sys` 2.1.2, for RUSTSEC-2026-0391, 0398, 0403 and 0410. zerobrew only uses the streaming decoder, on bottles and sources it has checksummed ([#485](https://github.com/zerobrewhq/zerobrew/pull/485))
+- Update `rusqlite` to 0.41, which bundles SQLite 3.54.1 through `libsqlite3-sys` 0.39.1, for RUSTSEC-2026-0459, and `url` to 2.5.9 for RUSTSEC-2026-0592 ([#509](https://github.com/zerobrewhq/zerobrew/pull/509))
 
 ## [0.4.2] - 2026-10-21
 

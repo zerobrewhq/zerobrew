@@ -373,6 +373,28 @@ impl ApiClient {
         }
     }
 
+    /// Look a formula up in what is already cached, with no network access:
+    /// the index (by name, then alias), then a previously fetched formula.
+    pub fn cached_formula(&self, name: &str) -> Option<Formula> {
+        if parse_tap_formula_ref(name).is_some() {
+            return None;
+        }
+        let cache = self.cache.as_ref()?;
+        let body = cache
+            .index_formula(name)
+            .or_else(|| {
+                cache
+                    .index_alias(name)
+                    .and_then(|canonical| cache.index_formula(&canonical))
+            })
+            .or_else(|| {
+                cache
+                    .get(&format!("{}/{}.json", self.base_url, name))
+                    .map(|entry| entry.body)
+            })?;
+        serde_json::from_str(&body).ok()
+    }
+
     async fn fetch_formula_json(&self, name: &str) -> Result<String, Error> {
         let url = format!("{}/{}.json", self.base_url, name);
 

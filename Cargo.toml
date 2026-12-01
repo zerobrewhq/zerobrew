@@ -25,7 +25,7 @@ tar = "0.4.44"
 xz2 = "0.1.7"
 zstd = "0.14.3"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-rusqlite = { version = "0.40.0", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }
 futures = "0.3.31"
 futures-util = "0.3.31"
 rayon = "1.11.0"

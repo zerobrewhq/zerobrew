@@ -7,6 +7,12 @@ pub fn execute(installer: &mut zb_io::Installer, formula: String) -> Result<(), 
         print_field("Version:", &keg.version);
         print_field("Store key:", &keg.store_key[..12]);
         print_field("Installed:", format_timestamp(keg.installed_at));
+        // Caveats come from the cached formula only, so info never hits the network.
+        if let Ok(Some(caveats)) = installer.installed_caveats(&keg.name) {
+            println!();
+            println!("{}", style("Caveats:").dim());
+            println!("{}", caveats.text);
+        }
     } else {
         println!("Formula '{}' is not installed.", formula);
     }
