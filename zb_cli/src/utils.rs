@@ -4,13 +4,20 @@ use zb_io::Installer;
 
 pub fn normalize_formula_name(name: &str) -> Result<String, zb_core::Error> {
     let trimmed = name.trim();
-    if let Some(token) = trimmed.strip_prefix("cask:") {
-        if token.is_empty() {
+    if let Some(token) = trimmed
+        .strip_prefix("cask:")
+        .or_else(|| trimmed.strip_prefix("homebrew/cask/"))
+    {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+-.@".contains(&b))
+        {
             return Err(zb_core::Error::InvalidArgument {
-                message: "cask token cannot be empty".to_string(),
+                message: format!("expected a Homebrew cask token, got {name:?}"),
             });
         }
-        return Ok(trimmed.to_string());
+        return Ok(format!("cask:{token}"));
     }
 
     if let Some((tap, formula)) = trimmed.rsplit_once('/') {
@@ -24,10 +31,6 @@ pub fn normalize_formula_name(name: &str) -> Result<String, zb_core::Error> {
             return Ok(formula.to_string());
         }
 
-        if tap == "homebrew/cask" {
-            return Ok(format!("cask:{formula}"));
-        }
-
         return Ok(trimmed.to_string());
     }
 
@@ -36,20 +39,11 @@ pub fn normalize_formula_name(name: &str) -> Result<String, zb_core::Error> {
 
 pub fn normalize_cask_target(target: &str) -> Result<String, zb_core::Error> {
     let trimmed = target.trim();
-    let token = trimmed
-        .strip_prefix("cask:")
-        .or_else(|| trimmed.strip_prefix("homebrew/cask/"))
-        .unwrap_or(trimmed);
-    if token.is_empty()
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_+-.@".contains(&b))
-    {
-        return Err(zb_core::Error::InvalidArgument {
-            message: format!("expected a Homebrew cask token, got {target:?}"),
-        });
+    if trimmed.starts_with("cask:") || trimmed.starts_with("homebrew/cask/") {
+        normalize_formula_name(trimmed)
+    } else {
+        normalize_formula_name(&format!("cask:{trimmed}"))
     }
-    Ok(format!("cask:{token}"))
 }
 
 pub fn format_formula_suggestions(requested: &str, suggestions: &[String]) -> Option<String> {

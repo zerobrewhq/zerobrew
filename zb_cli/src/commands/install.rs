@@ -6,26 +6,29 @@ use std::time::Instant;
 use zb_io::{InstallProgress, ProgressCallback};
 
 use crate::ui::StdUi;
-use crate::utils::{normalize_formula_name, suggest_homebrew, suggest_missing_formula_matches};
+use crate::utils::{
+    normalize_cask_target, normalize_formula_name, suggest_homebrew,
+    suggest_missing_formula_matches,
+};
 
 pub async fn execute(
     installer: &mut zb_io::Installer,
     formulas: Vec<String>,
+    cask: bool,
     no_link: bool,
     build_from_source: bool,
     ui: &mut StdUi,
 ) -> Result<(), zb_core::Error> {
     let start = Instant::now();
-    ui.heading(format!(
-        "Installing {}...",
-        style(formulas.join(", ")).bold()
-    ))
-    .map_err(ui_error)?;
-
     let mut normalized_names = Vec::new();
     let mut cask_names = Vec::new();
+    let normalize = if cask {
+        normalize_cask_target
+    } else {
+        normalize_formula_name
+    };
     for formula in &formulas {
-        match normalize_formula_name(formula) {
+        match normalize(formula) {
             Ok(name) => {
                 if name.starts_with("cask:") {
                     cask_names.push(name);
@@ -34,11 +37,20 @@ pub async fn execute(
                 }
             }
             Err(e) => {
-                suggest_homebrew(formula, &e);
+                if !matches!(e, zb_core::Error::InvalidArgument { .. }) {
+                    suggest_homebrew(formula, &e);
+                }
                 return Err(e);
             }
         }
     }
+
+    let targets = if cask { &cask_names } else { &formulas };
+    ui.heading(format!(
+        "Installing {}...",
+        style(targets.join(", ")).bold()
+    ))
+    .map_err(ui_error)?;
 
     let mut installed_count = 0usize;
     let mut notices = Vec::new();
