@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Update `zstd` to 0.14.3, with `zstd-safe` 8.2.0 and `zstd-sys` 2.1.2, for RUSTSEC-2026-0391, 0398, 0403 and 0410. zerobrew only uses the streaming decoder, on bottles and sources it has checksummed ([#485](https://github.com/zerobrewhq/zerobrew/pull/485))
+- Update `rusqlite` to 0.41, which bundles SQLite 3.54.1 through `libsqlite3-sys` 0.39.1, for RUSTSEC-2026-0459, and `url` to 2.5.9 for RUSTSEC-2026-0592 ([#509](https://github.com/zerobrewhq/zerobrew/pull/509))
 
 ## [0.4.2] - 2026-10-21
 
