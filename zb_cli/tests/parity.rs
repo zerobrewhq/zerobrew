@@ -600,6 +600,14 @@ fn ca_certificates_bundle_matches_homebrew() {
     let Some((brew, zb)) = install_both(case("ca-certificates")) else {
         return;
     };
+    // Runner images ship ca-certificates already installed, and `brew
+    // install` leaves a current keg alone, so Homebrew's bundle is the one
+    // built when the image was. Rebuild it now so both bundles drop the
+    // same expired certificates.
+    assert_success(
+        &brew.run(&["postinstall", "ca-certificates"]),
+        "brew postinstall ca-certificates",
+    );
     let script = zb_keg(&zb, "ca-certificates").join("libexec/post-install");
     assert!(
         zb_io::installer::post_install::known_ca_bundle_script(&script),
