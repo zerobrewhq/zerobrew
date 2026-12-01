@@ -159,8 +159,8 @@ pub struct Formula {
     /// Homebrew's declarative post-install steps, run after linking.
     #[serde(default)]
     pub post_install_steps: Vec<PostInstallStep>,
-    /// Text Homebrew shows after installing, with `{{token}}` paths like the
-    /// post-install steps.
+    /// Text Homebrew shows after installing. The API writes paths in it as
+    /// `$HOMEBREW_PREFIX`, `$HOMEBREW_CELLAR` and `/$HOME`.
     #[serde(default)]
     pub caveats: Option<String>,
 }
