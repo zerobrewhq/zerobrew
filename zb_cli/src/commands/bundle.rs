@@ -40,7 +40,8 @@ async fn install_from_file(
     let start = Instant::now();
     let mut post_install_failed = Vec::new();
     for formula in formulas {
-        let result = install::execute(installer, vec![formula.clone()], no_link, false, ui).await;
+        let result =
+            install::execute(installer, vec![formula.clone()], false, no_link, false, ui).await;
         if let Some(err) = keep_going_after_post_install(result, &mut post_install_failed)? {
             ui.error(err).map_err(ui_error)?;
         }
