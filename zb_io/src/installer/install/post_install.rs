@@ -67,29 +67,41 @@ impl Installer {
     }
 
     /// The caveats of an installed formula, as `zb info` shows them. They
-    /// come from the current formula definition, like `brew info`.
-    pub async fn installed_caveats(&self, name: &str) -> Result<Option<FormulaCaveats>, Error> {
+    /// come from the cached formula definition only, so `zb info` stays
+    /// local; casks and formulae not in the cache have none to show.
+    pub fn installed_caveats(&self, name: &str) -> Result<Option<FormulaCaveats>, Error> {
         let installed = self.db.get_installed(name).ok_or(Error::NotInstalled {
             name: name.to_string(),
         })?;
-        let formula = self.installed_formula(name, &installed.version).await?;
+        if name.starts_with("cask:") {
+            return Ok(None);
+        }
+        let Some(mut formula) = self.api_client.cached_formula(name) else {
+            return Ok(None);
+        };
+        pin_version(&mut formula, &installed.version);
         Ok(self.formula_caveats(&formula))
     }
 
     /// The current formula definition, pointed at the keg that is installed.
     async fn installed_formula(&self, name: &str, version: &str) -> Result<Formula, Error> {
         let mut formula = self.api_client.get_formula(name).await?;
-        if formula.effective_version() != version {
-            let (stable, revision) = match version.rsplit_once('_') {
-                Some((stable, revision)) if revision.chars().all(|c| c.is_ascii_digit()) => {
-                    (stable.to_string(), revision.parse().unwrap_or(0))
-                }
-                _ => (version.to_string(), 0),
-            };
-            formula.versions.stable = stable;
-            formula.revision = revision;
-        }
+        pin_version(&mut formula, version);
         Ok(formula)
+    }
+}
+
+/// Point a formula at the installed `version` when the definition moved on.
+fn pin_version(formula: &mut Formula, version: &str) {
+    if formula.effective_version() != version {
+        let (stable, revision) = match version.rsplit_once('_') {
+            Some((stable, revision)) if revision.chars().all(|c| c.is_ascii_digit()) => {
+                (stable.to_string(), revision.parse().unwrap_or(0))
+            }
+            _ => (version.to_string(), 0),
+        };
+        formula.versions.stable = stable;
+        formula.revision = revision;
     }
 }
 
@@ -136,11 +148,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn installed_caveats_come_from_the_formula_with_paths_expanded() {
+    async fn installed_caveats_come_from_the_cached_formula_with_paths_expanded() {
         let mock_server = MockServer::start().await;
         let tmp = tempfile::TempDir::new().unwrap();
         let (mut installer, _root, prefix) =
             super::super::tests::bare_installer(&mock_server, &tmp).await;
+        installer.api_client =
+            crate::network::ApiClient::with_base_url(format!("{}/formula", mock_server.uri()))
+                .unwrap()
+                .with_cache(crate::network::ApiCache::in_memory().unwrap());
 
         Mock::given(method("GET"))
             .and(path("/formula/thing.json"))
@@ -153,21 +169,28 @@ mod tests {
                     r#""caveats": "Config is in $HOMEBREW_PREFIX/etc/thing.conf\n""#,
                 )),
             )
+            .expect(1)
             .mount(&mock_server)
             .await;
         {
             let tx = installer.db.transaction().unwrap();
             tx.record_install("thing", "2.0.0", "deadbeef").unwrap();
+            tx.record_install("cask:tool", "1.0.0", "cafe").unwrap();
             tx.commit().unwrap();
         }
 
-        let caveats = installer.installed_caveats("thing").await.unwrap().unwrap();
+        // Nothing cached yet: no caveats, and no request made.
+        assert_eq!(installer.installed_caveats("thing").unwrap(), None);
+        assert_eq!(installer.installed_caveats("cask:tool").unwrap(), None);
+
+        installer.api_client.get_formula("thing").await.unwrap();
+        let caveats = installer.installed_caveats("thing").unwrap().unwrap();
         assert_eq!(caveats.name, "thing");
         assert_eq!(
             caveats.text,
             format!("Config is in {}/etc/thing.conf", prefix.display())
         );
-        assert!(installer.installed_caveats("other").await.is_err());
+        assert!(installer.installed_caveats("other").is_err());
     }
 
     #[tokio::test]
