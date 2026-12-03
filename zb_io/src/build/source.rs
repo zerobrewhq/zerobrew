@@ -94,11 +94,24 @@ async fn download_source_with(
         .build()
         .map_err(Error::network("failed to create HTTP client"))?;
 
+    let idle_timeout_error = |e: reqwest::Error, context: &'static str| {
+        if e.is_timeout() && !e.is_connect() {
+            Error::NetworkFailure {
+                message: format!(
+                    "source download from {url} timed out after {}s without receiving data",
+                    idle_timeout.as_secs()
+                ),
+            }
+        } else {
+            Error::network(context)(e)
+        }
+    };
+
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(Error::network("failed to download source"))?;
+        .map_err(|e| idle_timeout_error(e, "failed to download source"))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -107,18 +120,10 @@ async fn download_source_with(
         });
     }
 
-    let bytes = response.bytes().await.map_err(|e| {
-        if e.is_timeout() {
-            Error::NetworkFailure {
-                message: format!(
-                    "source download from {url} timed out after {}s without receiving data",
-                    idle_timeout.as_secs()
-                ),
-            }
-        } else {
-            Error::network("failed to read source response")(e)
-        }
-    })?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| idle_timeout_error(e, "failed to read source response"))?;
 
     fs::write(dest, &bytes)
         .await
@@ -269,6 +274,37 @@ mod tests {
         let started = std::time::Instant::now();
         let err = download_source_with(
             &url,
+            &dest,
+            Duration::from_secs(5),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected a timeout error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unresponsive_server_fails_with_timeout_error() {
+        // Accepts the connection but never writes response headers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("out");
+
+        let started = std::time::Instant::now();
+        let err = download_source_with(
+            &format!("http://{addr}/src"),
             &dest,
             Duration::from_secs(5),
             Duration::from_millis(150),
