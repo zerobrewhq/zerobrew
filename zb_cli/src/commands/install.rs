@@ -63,7 +63,7 @@ pub async fn execute(
             }
         };
 
-        let result = execute_formula_plan(installer, &formulas, plan, no_link, ui).await?;
+        let result = execute_formula_plan(installer, &formulas, plan, no_link, ui, None).await?;
         installed_count += result.installed;
         notices.extend(result.notices);
         post_install_failures.extend(result.post_install_failures);
@@ -149,24 +149,6 @@ fn post_install_key(name: &str) -> String {
     format!("{name} post-install")
 }
 
-pub async fn execute_formula_plan(
-    installer: &mut zb_io::Installer,
-    requested_formulas: &[String],
-    plan: zb_io::InstallPlan,
-    no_link: bool,
-    ui: &mut StdUi,
-) -> Result<zb_io::ExecuteResult, zb_core::Error> {
-    execute_formula_plan_tracking(
-        installer,
-        requested_formulas,
-        plan,
-        no_link,
-        ui,
-        Arc::new(Mutex::new(Vec::new())),
-    )
-    .await
-}
-
 /// Push the name of a package whose post-install failed onto `failed`.
 fn note_post_install_failure(failed: &Mutex<Vec<String>>, event: &InstallProgress) {
     if let InstallProgress::PostInstallFailed { name, .. } = event {
@@ -174,15 +156,15 @@ fn note_post_install_failure(failed: &Mutex<Vec<String>>, event: &InstallProgres
     }
 }
 
-/// Like `execute_formula_plan`, and records every package whose post-install
-/// failed in `post_install_failed`, including when the install errors overall.
-pub async fn execute_formula_plan_tracking(
+/// When `post_install_failed` is set, every package whose post-install failed
+/// is recorded there, including when the install errors overall.
+pub async fn execute_formula_plan(
     installer: &mut zb_io::Installer,
     requested_formulas: &[String],
     plan: zb_io::InstallPlan,
     no_link: bool,
     ui: &mut StdUi,
-    post_install_failed: Arc<Mutex<Vec<String>>>,
+    post_install_failed: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<zb_io::ExecuteResult, zb_core::Error> {
     ui.heading(format!(
         "Resolving dependencies ({} packages)...",
@@ -225,7 +207,9 @@ pub async fn execute_formula_plan_tracking(
     let done_style_clone = done_style.clone();
 
     let progress_callback: Arc<ProgressCallback> = Arc::new(Box::new(move |event| {
-        note_post_install_failure(&post_install_failed, &event);
+        if let Some(failed) = &post_install_failed {
+            note_post_install_failure(failed, &event);
+        }
         let mut bars = bars_clone.lock().unwrap();
         match event {
             InstallProgress::DownloadStarted { name, total_bytes } => {
