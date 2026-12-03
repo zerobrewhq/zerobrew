@@ -45,6 +45,14 @@ pub async fn execute(
         }
     }
 
+    // Clap rejects `--cask` with `-s`; apply the same rule to `cask:` and
+    // `homebrew/cask/` targets. Mixed requests still build formulas from source.
+    if build_from_source && normalized_names.is_empty() {
+        return Err(zb_core::Error::InvalidArgument {
+            message: "--build-from-source cannot be used with casks".to_string(),
+        });
+    }
+
     let targets = if cask { &cask_names } else { &formulas };
     ui.heading(format!(
         "Installing {}...",

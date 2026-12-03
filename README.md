@@ -85,7 +85,10 @@ The entrypoint supports `install`, `uninstall`, `list`, `info`, `outdated`,
 `upgrade`, `doctor`, `bundle`, and `update`, using the arguments and output
 supported by `zb`. `cleanup` runs `zb gc` and only removes unreferenced store
 entries. `update` refreshes the formula index; it does not update zerobrew itself.
-`brew install --cask` works for supported binary casks. Commands such as
+`brew install --cask` works for supported binary casks; it needs `zb` and
+`zb-brew` from the same release. If you use the entrypoint, update zerobrew
+with `bash -s -- --brew-compat` so the installer always replaces `zb-brew`
+too. Until both are updated, `brew install cask:<token>` works. Commands such as
 `search`, `services`, and `tap`, and list filters `--cask` and `--formula`, are
 not implemented and fail with a compatibility error.
 `zb migrate` requires real Homebrew on PATH and refuses this entrypoint.
