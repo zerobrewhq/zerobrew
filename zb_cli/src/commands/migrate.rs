@@ -1,5 +1,6 @@
 use crate::ui::{PromptDefault, StdUi};
 use console::style;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 pub async fn execute(
@@ -109,6 +110,12 @@ pub async fn execute(
         ui.blank_line().map_err(ui_error)?;
     }
 
+    let plan_deps: HashMap<String, Vec<String>> = plan
+        .items
+        .iter()
+        .map(|item| (item.install_name.clone(), item.formula.dependencies.clone()))
+        .collect();
+    let post_install_failed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     if !plan.items.is_empty() {
         crate::commands::install::execute_formula_plan(
             installer,
@@ -116,13 +123,18 @@ pub async fn execute(
             plan,
             false, // no_link
             ui,
+            Some(post_install_failed.clone()),
         )
         .await
         .ok();
     }
+    let post_install_failed = post_install_failed.lock().unwrap().clone();
 
-    let (successfully_installed, failed_installed) =
-        check_install_status(installer, &formula_names)?;
+    let InstallStatus {
+        migrated: successfully_installed,
+        not_installed: failed_installed,
+        post_install_incomplete,
+    } = check_install_status(installer, &formula_names, &post_install_failed, &plan_deps)?;
     let success_count = successfully_installed.len();
 
     ui.blank_line().map_err(ui_error)?;
@@ -147,6 +159,20 @@ pub async fn execute(
 
     if !packages.unresolved.is_empty() {
         print_unresolved(ui, &packages.unresolved)?;
+    }
+
+    if !post_install_incomplete.is_empty() {
+        ui.note(format!(
+            "{} formula(s) installed but their post-install steps did not finish, so they were not counted as migrated and will stay in Homebrew:",
+            post_install_incomplete.len()
+        ))
+        .map_err(ui_error)?;
+        for name in &post_install_incomplete {
+            ui.bullet(name).map_err(ui_error)?;
+        }
+        ui.println("Retry with `zb postinstall <formula>`.")
+            .map_err(ui_error)?;
+        ui.blank_line().map_err(ui_error)?;
     }
 
     if success_count == 0 {
@@ -260,14 +286,22 @@ fn print_unresolved(ui: &mut StdUi, names: &[String]) -> Result<(), zb_core::Err
     ui.blank_line().map_err(ui_error)
 }
 
-// FIXME: Abstract this return type to a more structured type (e.g., a struct)
+/// Where each requested formula ended up. Only `migrated` is safe to
+/// uninstall from Homebrew.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InstallStatus {
+    migrated: Vec<String>,
+    not_installed: Vec<String>,
+    /// Installed, but post-install steps did not finish.
+    post_install_incomplete: Vec<String>,
+}
+
 fn check_install_status(
     installer: &zb_io::Installer,
     formula_names: &[String],
-) -> Result<(Vec<String>, Vec<String>), zb_core::Error> {
-    let mut successfully_installed = Vec::new();
-    let mut failed_installed = Vec::new();
-
+    post_install_failed: &[String],
+    plan_deps: &HashMap<String, Vec<String>>,
+) -> Result<InstallStatus, zb_core::Error> {
     let installed_kegs =
         installer
             .list_installed()
@@ -275,21 +309,109 @@ fn check_install_status(
                 message: format!("Failed to verify installation status: {}", e),
             })?;
 
-    let installed_names: std::collections::HashSet<String> =
-        installed_kegs.into_iter().map(|k| k.name).collect();
-    for name in formula_names {
-        if !installed_names.contains(name) {
-            failed_installed.push(name.clone());
-        } else {
-            successfully_installed.push(name.clone());
+    let installed_names: HashSet<String> = installed_kegs.into_iter().map(|k| k.name).collect();
+    Ok(partition_install_status(
+        formula_names,
+        &installed_names,
+        post_install_failed,
+        plan_deps,
+    ))
+}
+
+/// True when `name`, or any dependency it pulled in through the plan, failed
+/// its post-install. Uninstalling such a leaf from Homebrew would take its
+/// working copy of the dependency with it.
+fn post_install_incomplete(
+    name: &str,
+    post_install_failed: &[String],
+    plan_deps: &HashMap<String, Vec<String>>,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![name];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        if post_install_failed.iter().any(|f| f == current) {
+            return true;
+        }
+        if let Some(deps) = plan_deps.get(current) {
+            stack.extend(deps.iter().map(String::as_str));
         }
     }
+    false
+}
 
-    Ok((successfully_installed, failed_installed))
+fn partition_install_status(
+    formula_names: &[String],
+    installed_names: &HashSet<String>,
+    post_install_failed: &[String],
+    plan_deps: &HashMap<String, Vec<String>>,
+) -> InstallStatus {
+    let mut status = InstallStatus::default();
+    for name in formula_names {
+        if !installed_names.contains(name) {
+            status.not_installed.push(name.clone());
+        } else if post_install_incomplete(name, post_install_failed, plan_deps) {
+            status.post_install_incomplete.push(name.clone());
+        } else {
+            status.migrated.push(name.clone());
+        }
+    }
+    status
 }
 
 fn ui_error(err: std::io::Error) -> zb_core::Error {
     zb_core::Error::StoreCorruption {
         message: format!("failed to write CLI output: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn post_install_failure_is_not_counted_as_migrated() {
+        let formulas = names(&["wget", "php", "jq"]);
+        let installed: HashSet<String> = ["wget", "php"].iter().map(|s| s.to_string()).collect();
+        let status =
+            partition_install_status(&formulas, &installed, &names(&["php"]), &HashMap::new());
+        assert_eq!(status.migrated, names(&["wget"]));
+        assert_eq!(status.not_installed, names(&["jq"]));
+        assert_eq!(status.post_install_incomplete, names(&["php"]));
+    }
+
+    #[test]
+    fn leaf_whose_dependency_failed_post_install_stays_on_homebrew() {
+        let formulas = names(&["wget", "tool", "jq"]);
+        let installed: HashSet<String> = ["wget", "tool", "jq", "python@3.11", "libyaml"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // tool -> libyaml -> python@3.11 (transitive); python@3.11 failed.
+        let deps = HashMap::from([
+            ("tool".to_string(), names(&["libyaml"])),
+            ("libyaml".to_string(), names(&["python@3.11"])),
+            ("wget".to_string(), names(&["libyaml2"])),
+        ]);
+        let status =
+            partition_install_status(&formulas, &installed, &names(&["python@3.11"]), &deps);
+        assert_eq!(status.migrated, names(&["wget", "jq"]));
+        assert_eq!(status.post_install_incomplete, names(&["tool"]));
+    }
+
+    #[test]
+    fn dependency_cycles_do_not_hang_the_closure_walk() {
+        let deps = HashMap::from([
+            ("a".to_string(), names(&["b"])),
+            ("b".to_string(), names(&["a"])),
+        ]);
+        assert!(!post_install_incomplete("a", &names(&["c"]), &deps));
+        assert!(post_install_incomplete("a", &names(&["b"]), &deps));
     }
 }

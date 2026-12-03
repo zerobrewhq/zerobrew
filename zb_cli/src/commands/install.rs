@@ -63,7 +63,7 @@ pub async fn execute(
             }
         };
 
-        let result = execute_formula_plan(installer, &formulas, plan, no_link, ui).await?;
+        let result = execute_formula_plan(installer, &formulas, plan, no_link, ui, None).await?;
         installed_count += result.installed;
         notices.extend(result.notices);
         post_install_failures.extend(result.post_install_failures);
@@ -149,12 +149,22 @@ fn post_install_key(name: &str) -> String {
     format!("{name} post-install")
 }
 
+/// Push the name of a package whose post-install failed onto `failed`.
+fn note_post_install_failure(failed: &Mutex<Vec<String>>, event: &InstallProgress) {
+    if let InstallProgress::PostInstallFailed { name, .. } = event {
+        failed.lock().unwrap().push(name.clone());
+    }
+}
+
+/// When `post_install_failed` is set, every package whose post-install failed
+/// is recorded there, including when the install errors overall.
 pub async fn execute_formula_plan(
     installer: &mut zb_io::Installer,
     requested_formulas: &[String],
     plan: zb_io::InstallPlan,
     no_link: bool,
     ui: &mut StdUi,
+    post_install_failed: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<zb_io::ExecuteResult, zb_core::Error> {
     ui.heading(format!(
         "Resolving dependencies ({} packages)...",
@@ -197,6 +207,9 @@ pub async fn execute_formula_plan(
     let done_style_clone = done_style.clone();
 
     let progress_callback: Arc<ProgressCallback> = Arc::new(Box::new(move |event| {
+        if let Some(failed) = &post_install_failed {
+            note_post_install_failure(failed, &event);
+        }
         let mut bars = bars_clone.lock().unwrap();
         match event {
             InstallProgress::DownloadStarted { name, total_bytes } => {
@@ -392,5 +405,25 @@ mod tests {
         let mut ui = Ui::with_writers(&mut out, std::io::sink());
         report_caveats(&mut ui, &[]).unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn records_only_post_install_failures() {
+        let failed = Mutex::new(Vec::new());
+        for event in [
+            InstallProgress::PostInstallStarted {
+                name: "php".to_string(),
+            },
+            InstallProgress::PostInstallFailed {
+                name: "php".to_string(),
+                message: "boom".to_string(),
+            },
+            InstallProgress::PostInstallCompleted {
+                name: "wget".to_string(),
+            },
+        ] {
+            note_post_install_failure(&failed, &event);
+        }
+        assert_eq!(*failed.lock().unwrap(), vec!["php"]);
     }
 }
