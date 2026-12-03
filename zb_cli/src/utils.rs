@@ -4,13 +4,20 @@ use zb_io::Installer;
 
 pub fn normalize_formula_name(name: &str) -> Result<String, zb_core::Error> {
     let trimmed = name.trim();
-    if let Some(token) = trimmed.strip_prefix("cask:") {
-        if token.is_empty() {
+    if let Some(token) = trimmed
+        .strip_prefix("cask:")
+        .or_else(|| trimmed.strip_prefix("homebrew/cask/"))
+    {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+-.@".contains(&b))
+        {
             return Err(zb_core::Error::InvalidArgument {
-                message: "cask token cannot be empty".to_string(),
+                message: format!("expected a Homebrew cask token, got {name:?}"),
             });
         }
-        return Ok(trimmed.to_string());
+        return Ok(format!("cask:{token}"));
     }
 
     if let Some((tap, formula)) = trimmed.rsplit_once('/') {
@@ -21,17 +28,29 @@ pub fn normalize_formula_name(name: &str) -> Result<String, zb_core::Error> {
         }
 
         if tap == "homebrew/core" {
+            // homebrew/core holds formulas only; don't let the stripped name
+            // turn into a `cask:` target that skipped cask token validation.
+            if formula.starts_with("cask:") {
+                return Err(zb_core::Error::InvalidArgument {
+                    message: format!("expected a Homebrew formula name, got {name:?}"),
+                });
+            }
             return Ok(formula.to_string());
-        }
-
-        if tap == "homebrew/cask" {
-            return Ok(format!("cask:{formula}"));
         }
 
         return Ok(trimmed.to_string());
     }
 
     Ok(trimmed.to_string())
+}
+
+pub fn normalize_cask_target(target: &str) -> Result<String, zb_core::Error> {
+    let trimmed = target.trim();
+    if trimmed.starts_with("cask:") || trimmed.starts_with("homebrew/cask/") {
+        normalize_formula_name(trimmed)
+    } else {
+        normalize_formula_name(&format!("cask:{trimmed}"))
+    }
 }
 
 pub fn format_formula_suggestions(requested: &str, suggestions: &[String]) -> Option<String> {
@@ -193,8 +212,8 @@ mod tests {
     use zb_io::{Installer, Linker};
 
     use super::{
-        format_formula_suggestions, get_prefix_path_for_os, normalize_formula_name,
-        suggest_missing_formula_matches,
+        format_formula_suggestions, get_prefix_path_for_os, normalize_cask_target,
+        normalize_formula_name, suggest_missing_formula_matches,
     };
 
     #[test]
@@ -255,6 +274,19 @@ mod tests {
     }
 
     #[test]
+    fn normalize_core_tap_rejects_cask_targets() {
+        for target in ["homebrew/core/cask:", "homebrew/core/cask:codex"] {
+            assert!(
+                matches!(
+                    normalize_formula_name(target),
+                    Err(zb_core::Error::InvalidArgument { .. })
+                ),
+                "accepted {target:?}"
+            );
+        }
+    }
+
+    #[test]
     fn normalize_external_tap_formula_keeps_full_name() {
         assert_eq!(
             normalize_formula_name("hashicorp/tap/terraform").unwrap(),
@@ -268,6 +300,40 @@ mod tests {
             normalize_formula_name("homebrew/cask/docker-desktop").unwrap(),
             "cask:docker-desktop".to_string()
         );
+    }
+
+    #[test]
+    fn normalize_cask_target_accepts_bare_and_prefixed_tokens() {
+        for target in [" codex ", "cask:codex", "homebrew/cask/codex"] {
+            assert_eq!(normalize_cask_target(target).unwrap(), "cask:codex");
+        }
+        assert_eq!(
+            normalize_cask_target("codex@beta").unwrap(),
+            "cask:codex@beta"
+        );
+    }
+
+    #[test]
+    fn normalize_cask_target_rejects_empty_or_invalid_tokens() {
+        for target in [
+            "",
+            "  ",
+            "cask:",
+            "homebrew/cask/",
+            "homebrew/core/jq",
+            "user/tap/codex",
+            "cask:cask:codex",
+            "codex beta",
+            "codex?other",
+        ] {
+            assert!(
+                matches!(
+                    normalize_cask_target(target),
+                    Err(zb_core::Error::InvalidArgument { .. })
+                ),
+                "accepted {target:?}"
+            );
+        }
     }
 
     #[test]

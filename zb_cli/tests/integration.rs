@@ -136,6 +136,37 @@ fn assert_stdout_contains(output: &Output, needle: &str) {
     );
 }
 
+#[test]
+fn install_cask_validates_all_targets_before_installing() {
+    let t = TestEnv::new();
+    let cask_token = "expected a Homebrew cask token";
+    let source_build = "--build-from-source cannot be used with casks";
+    for (targets, message) in [
+        (&["--cask", "codex", ""][..], cask_token),
+        (&["--cask", "codex", "codex beta"], cask_token),
+        (&["cask:codex", "cask:codex beta"], cask_token),
+        (
+            &["homebrew/cask/codex", "homebrew/cask/codex beta"],
+            cask_token,
+        ),
+        (
+            &["cask:codex", "homebrew/core/cask:"],
+            "expected a Homebrew formula name",
+        ),
+        (&["-s", "cask:codex"], source_build),
+        (&["-s", "homebrew/cask/codex", "cask:jq"], source_build),
+    ] {
+        let args: Vec<_> = std::iter::once("install")
+            .chain(targets.iter().copied())
+            .collect();
+        let output = t.zb(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Installing"));
+    }
+}
+
 fn assert_no_installed_symlinks(dir: &std::path::Path) {
     if !dir.exists() {
         return;
