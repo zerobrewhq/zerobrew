@@ -28,6 +28,13 @@ pub fn normalize_formula_name(name: &str) -> Result<String, zb_core::Error> {
         }
 
         if tap == "homebrew/core" {
+            // homebrew/core holds formulas only; don't let the stripped name
+            // turn into a `cask:` target that skipped cask token validation.
+            if formula.starts_with("cask:") {
+                return Err(zb_core::Error::InvalidArgument {
+                    message: format!("expected a Homebrew formula name, got {name:?}"),
+                });
+            }
             return Ok(formula.to_string());
         }
 
@@ -264,6 +271,19 @@ mod tests {
             normalize_formula_name("homebrew/core/wget").unwrap(),
             "wget".to_string()
         );
+    }
+
+    #[test]
+    fn normalize_core_tap_rejects_cask_targets() {
+        for target in ["homebrew/core/cask:", "homebrew/core/cask:codex"] {
+            assert!(
+                matches!(
+                    normalize_formula_name(target),
+                    Err(zb_core::Error::InvalidArgument { .. })
+                ),
+                "accepted {target:?}"
+            );
+        }
     }
 
     #[test]
