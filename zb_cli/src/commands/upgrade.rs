@@ -195,8 +195,6 @@ pub async fn execute(
 
     for pkg in &outdated {
         let name = &pkg.name;
-        ui.step_start(name).map_err(ui_error)?;
-
         match installer
             .upgrade(
                 name,
@@ -207,14 +205,12 @@ pub async fn execute(
             .await
         {
             Ok(result) => {
-                ui.step_ok().map_err(ui_error)?;
                 upgraded += 1;
                 notices.extend(result.notices);
                 post_install_failures.extend(result.post_install_failures);
                 caveats.extend(result.caveats);
             }
             Err(e) => {
-                ui.step_fail().map_err(ui_error)?;
                 errors.push((name.clone(), e));
             }
         }
