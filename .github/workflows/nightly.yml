@@ -1,0 +1,177 @@
+name: nightly
+
+# Every night, if main has moved since the last nightly, build it and publish the
+# binaries as the rolling `nightly` prerelease. A manual run always builds.
+# Prereleases never become "latest", so install.sh keeps resolving the last tagged release.
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  changes:
+    name: Check for new commits
+    runs-on: ubuntu-22.04
+    if: github.repository == 'zerobrewhq/zerobrew'
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - name: Skip the scheduled run when main has not moved
+        id: check
+        run: |
+          set -euo pipefail
+          build=true
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            nightly_sha=$(git ls-remote --tags "https://github.com/${{ github.repository }}" refs/tags/nightly | cut -f1)
+            if [[ "$nightly_sha" == "$GITHUB_SHA" ]]; then
+              build=false
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.artifact_name }}
+    runs-on: ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            artifact_name: zb-darwin-arm64
+            zbx_artifact_name: zbx-darwin-arm64
+            brew_artifact_name: zb-brew-darwin-arm64
+
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            artifact_name: zb-darwin-x64
+            zbx_artifact_name: zbx-darwin-x64
+            brew_artifact_name: zb-brew-darwin-x64
+
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            artifact_name: zb-linux-x64
+            zbx_artifact_name: zbx-linux-x64
+            brew_artifact_name: zb-brew-linux-x64
+
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            artifact_name: zb-linux-arm64
+            zbx_artifact_name: zbx-linux-arm64
+            brew_artifact_name: zb-brew-linux-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-${{ matrix.target }}
+
+      - name: Install Linux ARM64 cross toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build release binary
+        env:
+          LZMA_API_STATIC: "1"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+        run: cargo build --release --locked --target ${{ matrix.target }} --package zb_cli
+
+      - name: Verify no dynamic liblzma dependency (macOS)
+        if: contains(matrix.target, 'apple-darwin')
+        run: |
+          otool -L target/${{ matrix.target }}/release/zb
+          if otool -L target/${{ matrix.target }}/release/zb | grep -Eq '/opt/homebrew|/usr/local/opt|liblzma'; then
+            echo "error: unexpected dynamic dependency detected in release binary"
+            exit 1
+          fi
+
+      - name: Prepare binaries
+        run: |
+          cp target/${{ matrix.target }}/release/zb ${{ matrix.artifact_name }}
+          cp target/${{ matrix.target }}/release/zbx ${{ matrix.zbx_artifact_name }}
+          cp target/${{ matrix.target }}/release/zb-brew ${{ matrix.brew_artifact_name }}
+
+      - name: Upload zb binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
+          retention-days: 7
+
+      - name: Upload zbx binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.zbx_artifact_name }}
+          path: ${{ matrix.zbx_artifact_name }}
+          retention-days: 7
+
+      - name: Upload brew compatibility binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.brew_artifact_name }}
+          path: ${{ matrix.brew_artifact_name }}
+          retention-days: 7
+
+  nightly:
+    name: Publish nightly prerelease
+    needs: build
+    # A manual run from another branch must not overwrite the nightly of main
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: assets
+          pattern: "zb*-*"
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum -- * > SHA256SUMS
+
+      - name: Attest nightly artifacts
+        uses: actions/attest-build-provenance@v3.2.0
+        with:
+          subject-checksums: assets/SHA256SUMS
+
+      - name: Replace the nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Drop the previous nightly and its tag, then re-create both at this commit.
+          gh release delete nightly --yes --cleanup-tag || true
+          gh release create nightly assets/* \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Nightly $(date -u +%F) (${GITHUB_SHA::7})" \
+            --notes "Automated build of \`main\` at $GITHUB_SHA. Not a release: \`zb --version\` reports the version in Cargo.toml, not this commit."
