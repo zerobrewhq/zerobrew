@@ -989,4 +989,150 @@ end
         let bash = std::fs::read_to_string(keg.join("etc/bash_completion.d/foo")).unwrap();
         assert!(bash.contains("args:bash"), "cat saw EOF, no hang: {bash}");
     }
+
+    #[tokio::test]
+    async fn run_build_which_returns_first_executable_on_path() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+
+        let formula = r##"
+class Foo < Formula
+  def install
+    first = buildpath + "first"
+    second = buildpath + "second"
+    [first, second].each do |dir|
+      (dir + "zb-tool").write("#!/bin/sh\n")
+      File.chmod(0755, (dir + "zb-tool").to_s)
+    end
+    (first + "zb-plain").write("")
+    (first + "zb-dir").mkpath
+
+    path = [first, second].join(File::PATH_SEPARATOR)
+    found = which("zb-tool", path)
+    raise "not a Pathname: #{found.inspect}" unless found.is_a?(Pathname)
+    raise "first match should win: #{found}" unless found == first + "zb-tool"
+    raise "array path" unless which("zb-tool", [second.to_s]) == second + "zb-tool"
+    raise "non-executable file matched" unless which("zb-plain", path).nil?
+    raise "directory matched" unless which("zb-dir", path).nil?
+    raise "missing command matched" unless which("zb-missing", path).nil?
+
+    from_env = with_env(PATH: second) { which("zb-tool") }
+    raise "default PATH not used: #{from_env.inspect}" unless from_env == second + "zb-tool"
+
+    File.write(prefix + "ok", "ok")
+  end
+end
+"##;
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, formula)
+            .await
+            .unwrap();
+
+        let ok = prefix.join("Cellar").join("foo").join("1.0.0").join("ok");
+        assert_eq!(std::fs::read_to_string(ok).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn run_build_formula_opt_helpers_and_openssl_perl_check() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+
+        let formula = r##"
+class Foo < Formula
+  def install
+    opt = Pathname.new(ENV["ZEROBREW_PREFIX"]) + "opt" + "perl"
+    raise "prefix" unless formula_opt_prefix("perl") == opt
+    raise "tap name" unless formula_opt_prefix("homebrew/core/perl") == opt
+    raise "bin" unless formula_opt_bin("perl") == opt + "bin"
+    raise "lib" unless formula_opt_lib("perl") == opt + "lib"
+    raise "libexec" unless formula_opt_libexec("perl") == opt + "libexec"
+    raise "include" unless formula_opt_include("perl") == opt + "include"
+
+    perl = formula_opt_bin("perl") + "perl"
+    perl.write("#!/bin/sh\n")
+    File.chmod(0755, perl.to_s)
+
+    # The check at the start of openssl@3's install.
+    with_env(PATH: formula_opt_bin("perl")) do
+      ENV["PERL"] = formula_opt_bin("perl")/"perl" if which("perl") == formula_opt_bin("perl")/"perl"
+      File.write(prefix + "perl", ENV["PERL"])
+    end
+  end
+end
+"##;
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, formula)
+            .await
+            .unwrap();
+
+        let keg = prefix.join("Cellar").join("foo").join("1.0.0");
+        assert_eq!(
+            std::fs::read_to_string(keg.join("perl")).unwrap(),
+            prefix.join("opt/perl/bin/perl").display().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_build_supports_openssl_install_helpers() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+
+        let formula = r##"
+class Foo < Formula
+  def install
+    arch = Hardware::CPU.arch
+    expected = Hardware::CPU.arm? ? :arm64 : :x86_64
+    raise "arch: #{arch.inspect}" unless arch == expected
+    raise "arch_64_bit" unless Hardware::CPU.arch_64_bit == arch
+    raise "bottle? should be false" if build.bottle?
+    raise "pkgetc: #{pkgetc}" unless pkgetc == etc + "foo"
+    hosts = []
+    on_macos { hosts << :macos }
+    on_linux { hosts << :linux }
+    raise "on_macos/on_linux: #{hosts.inspect}" unless hosts == [OS.mac? ? :macos : :linux]
+
+    pkgetc.mkpath
+    touch %w[certs private].map { |subdir| (pkgetc + subdir).tap(&:mkpath) + ".keepme" }
+    mkdir_p prefix + "made-by-fileutils"
+    File.write(prefix + "arch", arch.to_s)
+  end
+end
+"##;
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, formula)
+            .await
+            .unwrap();
+
+        let keg = prefix.join("Cellar").join("foo").join("1.0.0");
+        let expected_arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        assert_eq!(
+            std::fs::read_to_string(keg.join("arch")).unwrap(),
+            expected_arch
+        );
+        assert!(keg.join("made-by-fileutils").is_dir());
+        assert!(prefix.join("etc/foo/certs/.keepme").is_file());
+        assert!(prefix.join("etc/foo/private/.keepme").is_file());
+    }
 }
