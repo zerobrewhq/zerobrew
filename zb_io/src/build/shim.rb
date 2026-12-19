@@ -96,6 +96,22 @@ module Hardware
     def self.is_64_bit?
       true
     end
+
+    # Homebrew Hardware::CPU.arch_64_bit and .arch (hardware.rb). The shim
+    # only runs on 64-bit hosts, so arch is always the 64-bit name.
+    def self.arch_64_bit
+      if arm?
+        :arm64
+      elsif intel?
+        :x86_64
+      else
+        :dunno
+      end
+    end
+
+    def self.arch
+      arch_64_bit
+    end
   end
 end
 
@@ -130,6 +146,23 @@ module Kernel
     ensure
       ENV.update(old_values)
     end
+  end
+
+  # Homebrew Utils::Shell.which (utils/shell.rb), exposed as Kernel#which
+  # (extend/kernel.rb). Returns the first executable file named cmd in the
+  # PATH entries as a Pathname, or nil. path can be a PATH-style string or
+  # an array of entries.
+  def which(cmd, path = ENV.fetch("PATH", ""))
+    entries = Array(path).flat_map { |entry| entry.to_s.split(File::PATH_SEPARATOR) }
+    entries.reject(&:empty?).uniq.each do |entry|
+      begin
+        executable = File.expand_path(cmd.to_s, entry)
+      rescue ArgumentError
+        next
+      end
+      return Pathname.new(executable) if File.file?(executable) && File.executable?(executable)
+    end
+    nil
   end
 end
 
@@ -269,9 +302,16 @@ class BuildOptions
   def stable?; true; end
   def with?(name); false; end
   def without?(name); true; end
+  # Homebrew BuildOptions#bottle?: true only for --build-bottle, which
+  # zerobrew never passes.
+  def bottle?; false; end
 end
 
 class Pathname
+  # Homebrew extend/pathname.rb: lets formulas pass a Pathname where Ruby
+  # wants a String, e.g. ENV["PERL"] = formula_opt_bin("perl")/"perl".
+  alias to_str to_s
+
   def install(*sources)
     sources.flatten.each do |src|
       if src.is_a?(Hash)
@@ -324,6 +364,11 @@ class Pathname
 end
 
 class Formula
+  # Homebrew's Formula includes FileUtils (formula.rb), so install blocks can
+  # call touch, rm_r, mkdir_p and friends bare. Methods defined below, such
+  # as cd and mv, take precedence over the FileUtils ones.
+  include FileUtils
+
   class << self
     attr_accessor :formula_name, :formula_version
 
@@ -411,6 +456,13 @@ class Formula
     end
   end
 
+  # Homebrew's Formula includes OnSystem::MacOSAndLinux, so install blocks
+  # and helper methods can branch on the host too, not only the class body.
+  def on_macos(&block); yield if OS.mac?; end
+  def on_linux(&block); yield if OS.linux?; end
+  def on_arm(&block); yield if Hardware::CPU.arm?; end
+  def on_intel(&block); yield if Hardware::CPU.intel?; end
+
   def name; self.class.formula_name; end
   def version; FormulaVersion.new(self.class.formula_version); end
   def build; BuildOptions.new; end
@@ -448,6 +500,17 @@ class Formula
   def opt_share; opt_prefix + "share"; end
   def opt_pkgshare; opt_prefix + "share" + name; end
 
+  # Homebrew Utils::Path::FormulaHelpers (utils/path.rb), included into
+  # Formula: the opt paths of another formula, by name. A tap prefix such as
+  # "homebrew/core/perl" is dropped, like Utils.name_from_full_name.
+  def formula_opt_prefix(formula_name)
+    Pathname.new(ZEROBREW_PREFIX) + "opt" + formula_name.to_s.split("/").last
+  end
+  def formula_opt_bin(formula_name); formula_opt_prefix(formula_name) + "bin"; end
+  def formula_opt_lib(formula_name); formula_opt_prefix(formula_name) + "lib"; end
+  def formula_opt_libexec(formula_name); formula_opt_prefix(formula_name) + "libexec"; end
+  def formula_opt_include(formula_name); formula_opt_prefix(formula_name) + "include"; end
+
   def bash_completion; prefix + "etc" + "bash_completion.d"; end
   def zsh_completion; share + "zsh" + "site-functions"; end
   def fish_completion; share + "fish" + "vendor_completions.d"; end
@@ -462,6 +525,11 @@ class Formula
 
   def etc
     Pathname.new(ZEROBREW_PREFIX) + "etc"
+  end
+
+  # Homebrew Formula#pkgetc: etc with the formula name, e.g. etc/openssl@3.
+  def pkgetc
+    etc + name
   end
 
   def var
