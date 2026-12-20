@@ -22,13 +22,28 @@ pub fn resolve_cask(token: &str, cask: &Value) -> Result<ResolvedCask, Error> {
     let mut sha256 = required_string(cask, "sha256")?;
     let version = required_string(cask, "version")?;
 
-    if let Some(variation) = select_platform_variation(cask) {
+    let variation = select_platform_variation(cask);
+    if let Some(variation) = variation {
         if let Some(variation_url) = variation.get("url").and_then(Value::as_str) {
             url = variation_url.to_string();
         }
         if let Some(variation_sha) = variation.get("sha256").and_then(Value::as_str) {
             sha256 = variation_sha.to_string();
         }
+    }
+
+    let artifact_source = variation
+        .filter(|v| v.get("artifacts").is_some_and(Value::is_array))
+        .unwrap_or(cask);
+    if let Some(kind) = artifact_types(artifact_source)
+        .find(|&kind| matches!(kind, "pkg" | "preflight_steps" | "postflight_steps"))
+    {
+        return Err(Error::InvalidArgument {
+            message: format!(
+                "cask '{token}' requires an unsupported '{kind}' artifact. \
+                 Use Homebrew's 'brew install --cask {token}' instead"
+            ),
+        });
     }
 
     if sha256 == "no_check" {
@@ -39,7 +54,12 @@ pub fn resolve_cask(token: &str, cask: &Value) -> Result<ResolvedCask, Error> {
 
     let binaries = parse_binary_artifacts(cask)?;
     if binaries.is_empty() {
-        let found = artifact_types(cask);
+        let types: Vec<_> = artifact_types(cask).collect();
+        let found = if types.is_empty() {
+            "none".to_string()
+        } else {
+            types.join(", ")
+        };
         return Err(Error::InvalidArgument {
             message: format!(
                 "cask '{token}' has no binary artifacts (found: {found}); \
@@ -107,22 +127,14 @@ fn preferred_variation_keys() -> &'static [&'static str] {
     }
 }
 
-fn artifact_types(cask: &Value) -> String {
-    let types: Vec<&str> = cask
-        .get("artifacts")
+fn artifact_types(cask: &Value) -> impl Iterator<Item = &str> {
+    cask.get("artifacts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|a| a.as_object())
         .flat_map(|obj| obj.keys())
         .map(String::as_str)
-        .collect();
-
-    if types.is_empty() {
-        "none".to_string()
-    } else {
-        types.join(", ")
-    }
 }
 
 fn parse_binary_artifacts(cask: &Value) -> Result<Vec<CaskBinary>, Error> {
@@ -266,6 +278,43 @@ mod tests {
 
         let err = resolve_cask("test", &cask).unwrap_err();
         assert!(matches!(err, Error::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn resolve_cask_rejects_unsupported_install_steps() {
+        for kind in ["pkg", "preflight_steps", "postflight_steps"] {
+            let cask = serde_json::json!({
+                "version": "1.0.0",
+                "url": "https://example.com/test.zip",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "artifacts": [{ "binary": ["bin/tool"] }, { (kind): [] }]
+            });
+
+            let msg = resolve_cask("test", &cask).unwrap_err().to_string();
+            assert!(msg.contains(kind), "got: {msg}");
+            assert!(msg.contains("brew install --cask test"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn resolve_cask_checks_install_steps_for_the_selected_platform() {
+        let binary = serde_json::json!([{ "binary": ["tool"] }]);
+        let with_step = serde_json::json!([{ "preflight_steps": [] }, { "binary": ["tool"] }]);
+        let mut cask = serde_json::json!({
+            "version": "1.0.0",
+            "url": "https://example.com/test.zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "artifacts": binary,
+            "variations": { "x86_64_linux": { "artifacts": with_step } }
+        });
+
+        let msg = resolve_cask("test", &cask).unwrap_err().to_string();
+        assert!(msg.contains("preflight_steps"), "got: {msg}");
+
+        cask["artifacts"] = with_step;
+        cask["variations"]["x86_64_linux"]["artifacts"] = binary;
+        assert!(resolve_cask("test", &cask).is_ok());
     }
 
     #[test]
