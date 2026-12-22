@@ -4,6 +4,7 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+mod java;
 #[cfg(target_os = "macos")]
 pub(crate) mod macho;
 mod phar;
