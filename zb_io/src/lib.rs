@@ -6,6 +6,7 @@ pub mod installer;
 pub mod network;
 pub mod path;
 pub mod progress;
+pub mod self_update;
 pub mod ssl;
 pub mod storage;
 
