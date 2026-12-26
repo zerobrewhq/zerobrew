@@ -37,12 +37,19 @@ brew install zerobrewhq/tap/zerobrew
 
 ## Update zerobrew
 
-If you used the standalone installer, rerun it:
+If you used the standalone installer, let `zb` update itself, or rerun the installer:
 
 ```bash
+zb self-update
+# or
 curl -fsSL https://zerobrew.rs/install | bash
 zb --version
 ```
+
+`zb self-update` downloads the latest release's binaries for your platform, checks them
+against the release's `SHA256SUMS`, and replaces `zb`, plus `zbx` and `zb-brew` when they
+are installed beside it. It leaves your shell configuration alone. Homebrew installs are
+refused; update those with Homebrew.
 
 If you installed with Homebrew:
 

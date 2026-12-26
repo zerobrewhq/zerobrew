@@ -35,6 +35,10 @@ async fn run(cli: Cli) -> Result<(), zb_core::Error> {
         return commands::man::execute(&out_dir);
     }
 
+    if matches!(cli.command, Commands::SelfUpdate) {
+        return commands::self_update::execute().await;
+    }
+
     let root = get_root_path(cli.root);
     let prefix = get_prefix_path(cli.prefix, &root);
 
@@ -53,6 +57,7 @@ async fn run(cli: Cli) -> Result<(), zb_core::Error> {
         Commands::Init { .. } => unreachable!(),
         Commands::Completion { .. } => unreachable!(),
         Commands::Man { out_dir: _ } => unreachable!(),
+        Commands::SelfUpdate => unreachable!(),
         Commands::Install {
             formulas,
             no_link,

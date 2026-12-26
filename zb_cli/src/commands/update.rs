@@ -13,7 +13,8 @@ pub async fn execute(installer: &mut zb_io::Installer) -> Result<(), zb_core::Er
     );
     println!(
         "{}",
-        style("This does not update the zb binary; use the installer or Homebrew for that.").dim()
+        style("This does not update the zb binary; use `zb self-update` or Homebrew for that.")
+            .dim()
     );
     Ok(())
 }

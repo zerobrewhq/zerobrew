@@ -147,6 +147,12 @@ mod tests {
     }
 
     #[test]
+    fn parses_self_update() {
+        let cli = Cli::try_parse_from(["zb", "self-update"]).unwrap();
+        assert!(matches!(cli.command, super::Commands::SelfUpdate));
+    }
+
+    #[test]
     fn outdated_quiet_and_verbose_conflict() {
         let result = Cli::try_parse_from(["zb", "outdated", "--quiet", "--verbose"]);
         assert!(result.is_err());
@@ -252,6 +258,8 @@ pub enum Commands {
     },
     /// Refresh cached formula metadata
     Update,
+    /// Update zb itself to the latest release (standalone installs)
+    SelfUpdate,
     /// List installed packages with newer versions available
     Outdated {
         #[arg(long, conflicts_with_all = ["quiet", "verbose"], help = "Output as JSON")]
