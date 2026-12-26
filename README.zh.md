@@ -59,7 +59,7 @@ brew install zerobrewhq/tap/zerobrew
 
 `cachebag/zerobrew` 和 `zerobrewhq/zerobrew` 这两个 tap 已迁移到 `zerobrewhq/tap`，会继续更新，无需任何操作。
 
-`zb update` 只刷新软件包元数据。`zb upgrade` 升级通过 zerobrew 安装的软件包。它们都不会更新 `zb` 二进制文件本身。
+`zb update` 只刷新软件包元数据。`zb upgrade` 升级通过 zerobrew 安装的软件包。它们都不会更新 `zb` 二进制文件本身。通过独立安装脚本安装时，可以运行 `zb self-update` 更新 `zb`（以及同目录下的 `zbx` 和 `zb-brew`），下载的文件会先按发布中的 `SHA256SUMS` 校验。
 
 ## 快速开始 (Quick start)
 
