@@ -53,6 +53,12 @@ jobs:
       - name: homebrew version
         run: brew --version
 
+      # Homebrew downloads with its own curl when that is newer than the
+      # system's. Timing node uninstalls libraries that curl links to, so
+      # the next download fails. Without it Homebrew uses /usr/bin/curl.
+      - name: uninstall homebrew's curl
+        run: brew uninstall --formula --ignore-dependencies --force curl
+
       - name: download the last release
         env:
           GH_TOKEN: ${{ github.token }}
