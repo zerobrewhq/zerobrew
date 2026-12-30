@@ -15,7 +15,7 @@ pub use extraction::extract_tarball;
 pub use installer::{
     DiagnosticReport, ExecuteResult, FormulaCaveats, HomebrewMigrationPackages, HomebrewPackage,
     InstallPlan, Installer, OutdatedPackage, PlanFailure, PostInstallNotice, RepairSummary,
-    create_installer, get_homebrew_packages,
+    create_installer, get_homebrew_packages, get_newly_exposed_formulas,
 };
 pub use network::{
     ApiCache, ApiClient, DownloadProgressCallback, DownloadRequest, Downloader, ParallelDownloader,

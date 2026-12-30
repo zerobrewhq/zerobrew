@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -155,6 +156,42 @@ pub fn resolve_leaves(
     Ok((formulas, unresolved))
 }
 
+fn list_leaves(brew: &Path, flags: &[&str]) -> Result<Vec<String>, Error> {
+    let output = Command::new(brew)
+        .arg("leaves")
+        .args(flags)
+        .output()
+        .map_err(Error::exec("failed to run 'brew leaves'"))?;
+
+    if !output.status.success() {
+        return Err((Error::exec("brew leaves failed"))(
+            String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+
+    Ok(parse_leaves_from_plain_text(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Get the formulas that became leaves since `seen` was collected
+///
+/// A formula the user installed is not a leaf while another one depends on it,
+/// so it only shows up once that one is uninstalled. Dependencies Homebrew did
+/// not autoremove are left out: zerobrew installs its own.
+pub fn get_newly_exposed_formulas(
+    brew: &Path,
+    seen: &HashSet<String>,
+) -> Result<HomebrewMigrationPackages, Error> {
+    let mut leaves = list_leaves(brew, &["--installed-on-request"])?;
+    leaves.retain(|leaf| !seen.contains(leaf));
+
+    let (formulas, unresolved) = resolve_leaves(brew, &leaves, |_| {})?;
+    let mut packages = categorize_packages(formulas);
+    packages.unresolved = unresolved;
+    Ok(packages)
+}
+
 /// Get all installed Homebrew packages, categorized for migration
 ///
 /// Only formulas from `homebrew/core` can be migrated to zerobrew.
@@ -164,18 +201,7 @@ pub fn get_homebrew_packages(
     brew: &Path,
     on_retry: impl FnOnce(usize),
 ) -> Result<HomebrewMigrationPackages, Error> {
-    let leaves_output = Command::new(brew)
-        .args(["leaves"])
-        .output()
-        .map_err(Error::exec("failed to run 'brew leaves'"))?;
-
-    if !leaves_output.status.success() {
-        return Err((Error::exec("brew leaves failed"))(
-            String::from_utf8_lossy(&leaves_output.stderr),
-        ));
-    }
-
-    let leaves = parse_leaves_from_plain_text(&String::from_utf8_lossy(&leaves_output.stdout));
+    let leaves = list_leaves(brew, &[])?;
 
     let (formulas, unresolved) = resolve_leaves(brew, &leaves, on_retry)?;
 
