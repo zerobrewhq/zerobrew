@@ -68,6 +68,15 @@ pub async fn execute(
 
     ui.heading(format!("Upgrading {}...", style(outdated.len()).bold()))
         .map_err(ui_error)?;
+    for pkg in &outdated {
+        ui.bullet(format!(
+            "{} {} → {}",
+            style(&pkg.name).green(),
+            style(&pkg.installed_version).dim(),
+            style(&pkg.current_version).dim(),
+        ))
+        .map_err(ui_error)?;
+    }
 
     let multi = MultiProgress::new();
     let bars: Arc<Mutex<HashMap<String, ProgressBar>>> = Arc::new(Mutex::new(HashMap::new()));
