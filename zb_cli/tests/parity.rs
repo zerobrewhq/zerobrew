@@ -114,18 +114,21 @@ impl Brew {
         });
     }
 
-    /// Install `formula` at the version the API currently serves and return
-    /// its keg path. Upgrades whatever the runner already has preinstalled.
+    /// Install `formula` from the bottle the API currently serves and return
+    /// its keg path. Runner images ship some formulae preinstalled, and
+    /// neither `brew install` nor `brew upgrade` replaces a keg whose bottle
+    /// was rebuilt at the same version, so those are reinstalled.
     fn install(&self, formula: &str) -> PathBuf {
         self.update();
+        let installed = stdout(&self.run(&["list", "--formula", "-1"]), "brew list");
+        let command = if installed.lines().any(|name| name.trim() == formula) {
+            "reinstall"
+        } else {
+            "install"
+        };
         assert_success(
-            &self.run(&["install", "--formula", formula]),
-            &format!("brew install {formula}"),
-        );
-        // No-op when the install above was fresh or already current.
-        assert_success(
-            &self.run(&["upgrade", "--formula", formula]),
-            &format!("brew upgrade {formula}"),
+            &self.run(&[command, "--formula", formula]),
+            &format!("brew {command} {formula}"),
         );
         // `opt/<formula>` points at the current keg even when older
         // versions are still in the Cellar.
