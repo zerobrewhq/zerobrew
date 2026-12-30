@@ -73,6 +73,12 @@ const KNOWN_SCRIPTS: &[KnownScript] = &[
         hash: "da9391b40cabf30802bab7f27cfbdd4292bbc79155a4731e671526351ee24825",
         excluded_keys: EXCLUDED_KEYS_2026_10_20,
     },
+    // ca-certificates 2026-12-03, rebuild 1 (homebrew-core 1ac29d1e): checks
+    // certificates in eight background jobs, with the same result.
+    KnownScript {
+        hash: "d3a3471db9478b73a52a7fe1c9c9170b264742f934b6e0cfb94a705e92219eb1",
+        excluded_keys: EXCLUDED_KEYS_2026_10_20,
+    },
 ];
 
 fn known_script(hash: &str) -> Option<&'static KnownScript> {
@@ -367,7 +373,11 @@ mod tests {
     use zb_core::{PathBase, PathSpec, StepAction, Sudo};
 
     /// The fixtures, one per row of [`KNOWN_SCRIPTS`], in the same order.
-    const SCRIPTS: &[&str] = &["post-install-0d382c72.sh", "post-install-da9391b4.sh"];
+    const SCRIPTS: &[&str] = &[
+        "post-install-0d382c72.sh",
+        "post-install-da9391b4.sh",
+        "post-install-d3a3471d.sh",
+    ];
 
     /// A stand-in for the real script: counts its runs and writes the
     /// source bundle to the destination with a marker.
@@ -492,13 +502,15 @@ mod tests {
             );
             outputs.push(expected);
         }
-        // The two scripts do differ on this input: the newer one drops the
-        // excluded roots, so matching both is not matching by accident.
+        // The first two scripts do differ on this input: the newer one drops
+        // the excluded roots, so matching both is not matching by accident.
         assert_ne!(outputs[0], outputs[1]);
         assert_eq!(
             pem::split_certificates(&outputs[0]).len(),
             pem::split_certificates(&outputs[1]).len() + 2
         );
+        // The third only changes how the second does its work.
+        assert_eq!(outputs[1], outputs[2]);
     }
 
     /// Where two bundles differ: the sizes, the first certificate that
