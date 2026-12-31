@@ -200,7 +200,11 @@ pub fn get_homebrew_packages(
 
 /// Resolve and pin the PATH entry before migration can install or uninstall anything.
 pub fn find_homebrew() -> Result<PathBuf, Error> {
-    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+    find_homebrew_in(env::split_paths(&env::var_os("PATH").unwrap_or_default()))
+}
+
+fn find_homebrew_in(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, Error> {
+    for dir in dirs {
         let path = dir.join("brew");
         let Ok(metadata) = fs::metadata(&path) else {
             continue;
@@ -215,7 +219,10 @@ pub fn find_homebrew() -> Result<PathBuf, Error> {
                 continue;
             }
         }
-        let path = fs::canonicalize(path).map_err(Error::file("cannot locate Homebrew"))?;
+        // Preserve symlinks so Homebrew/Linuxbrew computes its prefix from
+        // the PATH entry (e.g. /home/linuxbrew/.linuxbrew/bin/brew) instead of
+        // the symlink target inside Homebrew/bin/brew.
+        let path = std::path::absolute(&path).map_err(Error::file("cannot locate Homebrew"))?;
         validate_homebrew(&path)?;
         return Ok(path);
     }
@@ -242,6 +249,25 @@ fn validate_homebrew(path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn find_homebrew_preserves_symlink_path_for_linuxbrew() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("Homebrew").join("bin");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target = target_dir.join("brew");
+        fs::write(&target, "#!/bin/sh\nprintf 'Homebrew 4.6.20\\n'\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = bin_dir.join("brew");
+        symlink(&target, &link).unwrap();
+
+        let found = find_homebrew_in([bin_dir.clone()]).unwrap();
+        assert_eq!(found, std::path::absolute(&link).unwrap());
+    }
 
     #[cfg(unix)]
     #[test]
