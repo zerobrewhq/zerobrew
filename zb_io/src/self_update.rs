@@ -215,6 +215,67 @@ impl SelfUpdater {
     }
 }
 
+/// Rewrites the man pages of a standalone install with those of `zb`, as
+/// the installer writes them, and returns their directory.
+///
+/// The installer puts them in `share/man/man1` beside the `bin` directory
+/// holding `zb`. Nothing is done, and `None` returned, when no `zb.1` is
+/// there. The old pages are only removed once `zb man` has written the new
+/// ones.
+pub fn refresh_man_pages(zb: &Path) -> Result<Option<PathBuf>, Error> {
+    let Some(man_dir) = zb
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("share").join("man").join("man1"))
+    else {
+        return Ok(None);
+    };
+    if !man_dir.join("zb.1").is_file() {
+        return Ok(None);
+    }
+
+    let context = format!("cannot update the man pages in {}", man_dir.display());
+    let generated = tempfile::tempdir().map_err(Error::file(&context))?;
+    let output = output_of(
+        zb,
+        [
+            OsStr::new("man"),
+            OsStr::new("--out-dir"),
+            generated.path().as_os_str(),
+        ],
+    )
+    .map_err(Error::exec(&context))?;
+    if !output.status.success() || !generated.path().join("zb.1").is_file() {
+        return Err(Error::ExecutionError {
+            message: format!(
+                "{context}: `zb man` failed ({}): {}",
+                output.status,
+                first_line(&output.stderr)
+            ),
+        });
+    }
+
+    // Remove the pages of the old version, as the installer does.
+    for entry in fs::read_dir(&man_dir).map_err(Error::file(&context))? {
+        let entry = entry.map_err(Error::file(&context))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "zb.1" || (name.starts_with("zb-") && name.ends_with(".1")) {
+            fs::remove_file(entry.path()).map_err(Error::file(&context))?;
+        }
+    }
+    for entry in fs::read_dir(generated.path()).map_err(Error::file(&context))? {
+        let path = entry.map_err(Error::file(&context))?.path();
+        if let Some(name) = path
+            .file_name()
+            .filter(|_| path.extension() == Some(OsStr::new("1")))
+        {
+            fs::copy(&path, man_dir.join(name)).map_err(Error::file(&context))?;
+        }
+    }
+    Ok(Some(man_dir))
+}
+
 /// Runs the staged `zb --version`, failing when it cannot start or exits
 /// with an error.
 async fn check_runs(zb: PathBuf) -> Result<(), Error> {
@@ -624,5 +685,69 @@ mod tests {
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old zb");
         assert_eq!(fs::read_to_string(&zbx_path).unwrap(), "old zbx");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    /// A `zb` in `bin` whose `zb man --out-dir DIR` runs `body` with DIR in
+    /// `$3`, and `share/man/man1` holding the given pages.
+    #[cfg(unix)]
+    fn install_with_man_pages(body: &str, pages: &[&str]) -> (TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, bin) = bin_dir();
+        let zb = bin.join("zb");
+        fs::write(&zb, script(body)).unwrap();
+        fs::set_permissions(&zb, fs::Permissions::from_mode(0o755)).unwrap();
+        let man_dir = root.path().join("share/man/man1");
+        if !pages.is_empty() {
+            fs::create_dir_all(&man_dir).unwrap();
+        }
+        for page in pages {
+            fs::write(man_dir.join(page), "old").unwrap();
+        }
+        (root, zb, man_dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refreshes_installed_man_pages() {
+        let (_root, zb, man_dir) = install_with_man_pages(
+            r#"printf new > "$3/zb.1"; printf new > "$3/zb-install.1""#,
+            &["zb.1", "zb-removed.1", "other.1"],
+        );
+
+        assert_eq!(refresh_man_pages(&zb).unwrap(), Some(man_dir.clone()));
+
+        assert_eq!(fs::read_to_string(man_dir.join("zb.1")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(man_dir.join("zb-install.1")).unwrap(),
+            "new"
+        );
+        // Pages of the old version go; pages of other tools stay.
+        assert!(!man_dir.join("zb-removed.1").exists());
+        assert_eq!(fs::read_to_string(man_dir.join("other.1")).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_man_pages_alone_when_none_are_installed() {
+        let (root, zb, _) = install_with_man_pages("exit 1", &[]);
+
+        assert_eq!(refresh_man_pages(&zb).unwrap(), None);
+        assert!(!root.path().join("share").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_old_man_pages_when_zb_man_fails() {
+        let (_root, zb, man_dir) =
+            install_with_man_pages("echo broken >&2; exit 1", &["zb.1", "zb-install.1"]);
+
+        let err = refresh_man_pages(&zb).unwrap_err();
+
+        assert!(err.to_string().contains("broken"), "{err}");
+        assert_eq!(fs::read_to_string(man_dir.join("zb.1")).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(man_dir.join("zb-install.1")).unwrap(),
+            "old"
+        );
     }
 }
