@@ -101,6 +101,7 @@ zb bundle                       # 从 Brewfile 安装
 zb bundle install -f myfile     # 从自定义文件安装
 zb bundle dump                  # 将已安装的软件包导出到 Brewfile
 zb bundle dump -f out --force   # 导出到自定义文件（覆盖）
+zb search python                # 按名称或别名查找软件包
 zb uninstall jq                 # 卸载单个软件包
 zb outdated                     # 列出有新版本可用的软件包
 zb upgrade                      # 升级所有已过期的软件包
