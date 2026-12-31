@@ -575,7 +575,9 @@ impl Linker {
                     continue;
                 }
 
-                if dst_is_dir || mode == DirMode::Mkpath {
+                // Homebrew links a keg entry that is itself a symlink as is,
+                // like Qt's `Frameworks/QtCore.framework -> ../lib/...`.
+                if dst_is_dir || (mode == DirMode::Mkpath && !src_path.is_symlink()) {
                     linked.extend(Self::link_recursive(&src_path, &dst_path, top, &entry_rel)?);
                     continue;
                 }
@@ -1015,6 +1017,41 @@ mod tests {
 
         linker.unlink_keg(&other_keg).unwrap();
         assert!(!framework.exists());
+    }
+
+    /// Qt bottles ship `Frameworks/QtCore.framework -> ../lib/QtCore.framework`.
+    /// Homebrew links a symlinked entry as is, so the prefix gets one link
+    /// rather than a `QtCore.framework` directory filled with links.
+    #[test]
+    fn links_a_symlinked_framework_as_one_link() {
+        let tmp = TempDir::new().unwrap();
+        let keg = tmp.path().join("cellar/qtbase/6.10.0");
+        let lib_framework = keg.join("lib/QtCore.framework");
+        fs::create_dir_all(lib_framework.join("Versions/A/Headers")).unwrap();
+        fs::write(lib_framework.join("Versions/A/QtCore"), "qt").unwrap();
+        std::os::unix::fs::symlink("A", lib_framework.join("Versions/Current")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/QtCore", lib_framework.join("QtCore"))
+            .unwrap();
+        fs::create_dir_all(keg.join("Frameworks")).unwrap();
+        std::os::unix::fs::symlink(
+            "../lib/QtCore.framework",
+            keg.join("Frameworks/QtCore.framework"),
+        )
+        .unwrap();
+
+        let linker = Linker::new(tmp.path()).unwrap();
+        linker.link_keg(&keg).unwrap();
+
+        let framework = tmp.path().join("Frameworks/QtCore.framework");
+        assert!(framework.is_symlink());
+        assert_eq!(
+            fs::read_link(&framework).unwrap(),
+            keg.join("Frameworks/QtCore.framework")
+        );
+        assert_eq!(fs::read(framework.join("QtCore")).unwrap(), b"qt");
+
+        linker.unlink_keg(&keg).unwrap();
+        assert!(framework.symlink_metadata().is_err());
     }
 
     /// Homebrew links `include/<pkg>` and `share/doc/<pkg>` as one symlink
