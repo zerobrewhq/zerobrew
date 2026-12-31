@@ -2,7 +2,7 @@ use std::{env, fs};
 
 use console::style;
 use zb_core::Error;
-use zb_io::self_update::{SelfUpdate, SelfUpdater, installed_by_homebrew};
+use zb_io::self_update::{SelfUpdate, SelfUpdater, installed_by_homebrew, refresh_man_pages};
 
 pub async fn execute() -> Result<(), Error> {
     let exe = env::current_exe()
@@ -40,6 +40,22 @@ pub async fn execute() -> Result<(), Error> {
         SelfUpdate::Updated { from, to, replaced } => {
             for path in &replaced {
                 println!("    {} Replaced {}", style("✓").green(), path.display());
+            }
+            match refresh_man_pages(&exe) {
+                Ok(Some(man_dir)) => {
+                    println!(
+                        "    {} Updated the man pages in {}",
+                        style("✓").green(),
+                        man_dir.display()
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "{} {e}; rerun the installer to update them",
+                        style("warning:").yellow().bold()
+                    );
+                }
             }
             println!(
                 "{} Updated zerobrew from {} to {}",

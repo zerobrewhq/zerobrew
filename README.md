@@ -48,8 +48,10 @@ zb --version
 
 `zb self-update` downloads the latest release's binaries for your platform, checks them
 against the release's `SHA256SUMS`, and replaces `zb`, plus `zbx` and `zb-brew` when they
-are installed beside it. It leaves your shell configuration alone. Homebrew installs are
-refused; update those with Homebrew.
+are installed beside it. It only replaces them once the new `zb` runs, and swaps `zb`
+last, so running it again finishes an interrupted update. Man pages the installer put in
+`share/man/man1` beside the `bin` directory are rewritten too. It leaves your shell
+configuration alone. Homebrew installs are refused; update those with Homebrew.
 
 If you installed with Homebrew:
 
