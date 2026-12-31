@@ -2,15 +2,21 @@
 //!
 //! This follows the standalone installer: the same release assets, picked by
 //! OS and architecture, and every download is checked against the release's
-//! `SHA256SUMS` before anything on disk is replaced.
+//! `SHA256SUMS`, and the new `zb` has to run, before anything on disk is
+//! replaced.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use zb_core::Error;
+
+use tempfile::TempPath;
 
 use crate::checksum::verify_sha256_bytes;
 
@@ -99,11 +105,14 @@ impl SelfUpdater {
     }
 
     /// Replaces `exe`, and `zbx` / `zb-brew` beside it, with the latest
-    /// release when it is newer than `current_version`.
+    /// release when it is newer than `current_version`. Nothing is replaced
+    /// when either version cannot be parsed.
     ///
-    /// All downloads are verified before any file is replaced. Each file is
-    /// written next to its target and renamed over it, so a running binary is
-    /// never modified in place.
+    /// All downloads are verified, and the new `zb` must run `--version`,
+    /// before any file is replaced. Each file is written next to its target
+    /// and renamed over it, so a running binary is never modified in place.
+    /// `zb` is renamed last: if the run stops halfway, `zb` still reports the
+    /// old version and running `zb self-update` again finishes the job.
     pub async fn update(
         &self,
         exe: &Path,
@@ -117,8 +126,17 @@ impl SelfUpdater {
         let tag = self.latest_tag().await?;
         let latest = tag.trim_start_matches('v').to_string();
         let current = current_version.trim_start_matches('v').to_string();
-        if !is_newer(&latest, &current) {
-            return Ok(SelfUpdate::UpToDate { current, latest });
+        match is_newer(&latest, &current) {
+            Some(true) => {}
+            Some(false) => return Ok(SelfUpdate::UpToDate { current, latest }),
+            None => {
+                return Err(Error::ExecutionError {
+                    message: format!(
+                        "cannot compare zb {current} with the latest release {latest}; \
+                         nothing was replaced"
+                    ),
+                });
+            }
         }
 
         let sums = self.fetch_text(&tag, "SHA256SUMS").await?;
@@ -147,11 +165,22 @@ impl SelfUpdater {
                 })?;
             let bytes = self.fetch_bytes(&tag, &asset).await?;
             verify_sha256_bytes(&bytes, Some(expected))?;
-            staged.push((stage(dir, name, &bytes)?, target));
+            staged.push((name, stage(dir, name, &bytes)?, target));
         }
 
+        // A release build can need a newer system than the one it lands on
+        // (glibc, for example), so make sure it runs before swapping it in.
+        let new_zb = staged
+            .iter()
+            .find(|(name, ..)| *name == "zb")
+            .map(|(_, file, _)| file.to_path_buf())
+            .expect("zb is always staged");
+        check_runs(new_zb).await?;
+
+        // Swap zb last, so an interrupted run is finished by the next one.
+        staged.sort_by_key(|(name, ..)| *name == "zb");
         let mut replaced = Vec::new();
-        for (file, target) in staged {
+        for (_, file, target) in staged {
             file.persist(&target).map_err(|e| Error::FileError {
                 message: format!("cannot replace {}: {}", target.display(), e.error),
             })?;
@@ -186,8 +215,59 @@ impl SelfUpdater {
     }
 }
 
-/// Writes `bytes` to an executable temporary file in `dir`.
-fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+/// Runs the staged `zb --version`, failing when it cannot start or exits
+/// with an error.
+async fn check_runs(zb: PathBuf) -> Result<(), Error> {
+    let context = "the new zb does not run on this system; nothing was replaced";
+    let output = tokio::task::spawn_blocking(move || output_of(&zb, ["--version"]))
+        .await
+        .map_err(Error::exec(context))?
+        .map_err(Error::exec(context))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(Error::ExecutionError {
+        message: format!(
+            "{context} ({}): {}",
+            output.status,
+            first_line(&output.stderr)
+        ),
+    })
+}
+
+/// The first non-empty line of a command's error output.
+fn first_line(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Runs `program` and collects its output. A file that was just written can
+/// briefly be "busy" on Linux while another thread's fork still holds the
+/// write handle, so that error is retried a few times.
+fn output_of<I, S>(program: &Path, args: I) -> io::Result<Output>
+where
+    I: IntoIterator<Item = S> + Clone,
+    S: AsRef<OsStr>,
+{
+    let mut attempts = 0;
+    loop {
+        match Command::new(program).args(args.clone()).output() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Writes `bytes` to an executable temporary file in `dir`, closed so it can
+/// be run.
+fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<TempPath, Error> {
     let context = format!("cannot write the new {name} into {}", dir.display());
     let mut file = tempfile::Builder::new()
         .prefix(&format!(".{name}.update-"))
@@ -201,7 +281,7 @@ fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<tempfile::NamedTempFile
             .set_permissions(fs::Permissions::from_mode(0o755))
             .map_err(Error::file(&context))?;
     }
-    Ok(file)
+    Ok(file.into_temp_path())
 }
 
 /// Parses `sha256sum` output: `<hex>  <name>`, or `<hex> *<name>` in binary mode.
@@ -216,14 +296,34 @@ fn parse_checksums(text: &str) -> HashMap<&str, &str> {
         .collect()
 }
 
-/// Whether version `latest` is newer than `current`, comparing dot-separated
-/// numbers. Versions that do not parse are only "newer" when they differ.
-fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
-    match (parse(latest), parse(current)) {
-        (Some(latest), Some(current)) => latest > current,
-        _ => latest != current,
-    }
+/// Whether version `latest` is newer than `current`, or `None` when either
+/// does not parse.
+///
+/// The dot-separated numbers are compared, as semver orders versions: build
+/// metadata (`0.4.0+dev`) is ignored, and a pre-release (`0.5.0-dev`) comes
+/// before the release with the same numbers.
+fn is_newer(latest: &str, current: &str) -> Option<bool> {
+    let (latest, latest_pre) = parse_version(latest)?;
+    let (current, current_pre) = parse_version(current)?;
+    Some(match latest.cmp(&current) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => current_pre && !latest_pre,
+    })
+}
+
+/// Splits a version into its numbers and whether it is a pre-release.
+fn parse_version(version: &str) -> Option<(Vec<u64>, bool)> {
+    let version = version.split_once('+').map_or(version, |(v, _)| v);
+    let (numbers, pre_release) = match version.split_once('-') {
+        Some((numbers, _)) => (numbers, true),
+        None => (version, false),
+    };
+    let numbers = numbers
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    Some((numbers, pre_release))
 }
 
 #[cfg(test)]
@@ -270,10 +370,23 @@ mod tests {
         server
     }
 
+    /// A `bin` directory inside a temporary install root.
+    fn bin_dir() -> (TempDir, PathBuf) {
+        let root = TempDir::new().unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        (root, bin)
+    }
+
     fn install(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, format!("old {name}")).unwrap();
         path
+    }
+
+    /// A stand-in release binary: a shell script running `body`.
+    fn script(body: &str) -> Vec<u8> {
+        format!("#!/bin/sh\n{body}\n").into_bytes()
     }
 
     #[test]
@@ -296,10 +409,30 @@ mod tests {
 
     #[test]
     fn compares_versions_numerically() {
-        assert!(is_newer("0.4.10", "0.4.9"));
-        assert!(is_newer("0.5.0", "0.4.2"));
-        assert!(!is_newer("0.4.2", "0.4.2"));
-        assert!(!is_newer("0.4.2", "0.5.0"));
+        assert_eq!(is_newer("0.4.10", "0.4.9"), Some(true));
+        assert_eq!(is_newer("0.5.0", "0.4.2"), Some(true));
+        assert_eq!(is_newer("0.4.2", "0.4.2"), Some(false));
+        assert_eq!(is_newer("0.4.2", "0.5.0"), Some(false));
+    }
+
+    #[test]
+    fn compares_dev_and_pre_release_versions() {
+        // Build metadata is ignored.
+        assert_eq!(is_newer("0.4.0", "0.4.0+dev"), Some(false));
+        assert_eq!(is_newer("0.4.1", "0.4.0+dev"), Some(true));
+        // A pre-release is older than its release only.
+        assert_eq!(is_newer("0.4.2", "0.5.0-dev"), Some(false));
+        assert_eq!(is_newer("0.5.0", "0.5.0-dev"), Some(true));
+        assert_eq!(is_newer("0.5.0-rc.1", "0.5.0"), Some(false));
+        assert_eq!(is_newer("0.5.0-dev+abc", "0.4.2"), Some(true));
+    }
+
+    #[test]
+    fn does_not_compare_versions_that_do_not_parse() {
+        assert_eq!(is_newer("0.5.0", "nightly"), None);
+        assert_eq!(is_newer("latest", "0.4.2"), None);
+        assert_eq!(is_newer("0.5.0", ""), None);
+        assert_eq!(is_newer("0.5.0", "0.4.x"), None);
     }
 
     #[test]
@@ -310,9 +443,11 @@ mod tests {
         assert!(!installed_by_homebrew(Path::new("/home/me/.local/bin/zb")));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn replaces_zb_and_installed_siblings() {
-        let (zb, zbx) = (b"new zb".as_slice(), b"new zbx".as_slice());
+        let zb = script("echo zb 0.5.0");
+        let (zb, zbx) = (zb.as_slice(), b"new zbx".as_slice());
         let sums = format!(
             "{}  zb-linux-x64\n{}  zbx-linux-x64\n{}  zb-brew-linux-x64\n",
             sha256(zb),
@@ -325,9 +460,9 @@ mod tests {
             &sums,
         )
         .await;
-        let dir = TempDir::new().unwrap();
-        let exe = install(dir.path(), "zb");
-        let zbx_path = install(dir.path(), "zbx");
+        let (_root, dir) = bin_dir();
+        let exe = install(&dir, "zb");
+        let zbx_path = install(&dir, "zbx");
 
         let updater = SelfUpdater::new(format!("{}/releases", server.uri()));
         let outcome = updater
@@ -340,13 +475,14 @@ mod tests {
             SelfUpdate::Updated {
                 from: "0.4.2".into(),
                 to: "0.5.0".into(),
-                replaced: vec![exe.clone(), zbx_path.clone()],
+                // zb is swapped last.
+                replaced: vec![zbx_path.clone(), exe.clone()],
             }
         );
         assert_eq!(fs::read(&exe).unwrap(), zb);
         assert_eq!(fs::read(&zbx_path).unwrap(), zbx);
         // zb-brew was not installed, so it is not added.
-        assert!(!dir.path().join("zb-brew").exists());
+        assert!(!dir.join("zb-brew").exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -354,14 +490,14 @@ mod tests {
             assert_eq!(mode & 0o777, 0o755);
         }
         // No temporary files are left behind.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[tokio::test]
     async fn leaves_binaries_alone_when_up_to_date() {
         let server = release("v0.4.2", &[], "").await;
-        let dir = TempDir::new().unwrap();
-        let exe = install(dir.path(), "zb");
+        let (_root, dir) = bin_dir();
+        let exe = install(&dir, "zb");
 
         let updater = SelfUpdater::new(format!("{}/releases", server.uri()));
         let outcome = updater
@@ -380,6 +516,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_dev_builds_of_the_latest_release_or_newer() {
+        for (tag, current) in [("v0.4.0", "0.4.0+dev"), ("v0.4.2", "0.5.0-dev")] {
+            let server = release(tag, &[], "").await;
+            let (_root, dir) = bin_dir();
+            let exe = install(&dir, "zb");
+
+            let updater = SelfUpdater::new(format!("{}/releases", server.uri()));
+            let outcome = updater
+                .update(&exe, current, "linux", "x86_64")
+                .await
+                .unwrap();
+
+            assert_eq!(
+                outcome,
+                SelfUpdate::UpToDate {
+                    current: current.into(),
+                    latest: tag.trim_start_matches('v').into()
+                }
+            );
+            assert_eq!(fs::read_to_string(&exe).unwrap(), "old zb");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn replaces_nothing_when_a_version_does_not_parse() {
+        let server = release("v0.5.0", &[], "").await;
+        let (_root, dir) = bin_dir();
+        let exe = install(&dir, "zb");
+
+        let updater = SelfUpdater::new(format!("{}/releases", server.uri()));
+        let err = updater
+            .update(&exe, "nightly", "linux", "x86_64")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, Error::ExecutionError { message } if message.contains("cannot compare")),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old zb");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaces_nothing_when_the_new_zb_does_not_run() {
+        let zb = script("echo 'GLIBC_2.34 not found' >&2; exit 1");
+        let (zb, zbx) = (zb.as_slice(), b"new zbx".as_slice());
+        let sums = format!(
+            "{}  zb-linux-x64\n{}  zbx-linux-x64\n",
+            sha256(zb),
+            sha256(zbx)
+        );
+        let server = release(
+            "v0.5.0",
+            &[("zb-linux-x64", zb), ("zbx-linux-x64", zbx)],
+            &sums,
+        )
+        .await;
+        let (_root, dir) = bin_dir();
+        let exe = install(&dir, "zb");
+        let zbx_path = install(&dir, "zbx");
+
+        let updater = SelfUpdater::new(format!("{}/releases", server.uri()));
+        let err = updater
+            .update(&exe, "0.4.2", "linux", "x86_64")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, Error::ExecutionError { message } if message.contains("GLIBC_2.34")),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old zb");
+        assert_eq!(fs::read_to_string(&zbx_path).unwrap(), "old zbx");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
     async fn replaces_nothing_when_a_checksum_does_not_match() {
         let (zb, zbx) = (b"new zb".as_slice(), b"new zbx".as_slice());
         // zb's checksum matches; zbx's download does not.
@@ -394,9 +610,9 @@ mod tests {
             &sums,
         )
         .await;
-        let dir = TempDir::new().unwrap();
-        let exe = install(dir.path(), "zb");
-        let zbx_path = install(dir.path(), "zbx");
+        let (_root, dir) = bin_dir();
+        let exe = install(&dir, "zb");
+        let zbx_path = install(&dir, "zbx");
 
         let updater = SelfUpdater::new(format!("{}/releases", server.uri()));
         let err = updater
@@ -407,6 +623,6 @@ mod tests {
         assert!(matches!(err, Error::ChecksumMismatch { .. }));
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old zb");
         assert_eq!(fs::read_to_string(&zbx_path).unwrap(), "old zbx");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     }
 }
