@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::path::Path;
+
 use serde_json::Value;
 use zb_core::Error;
 
@@ -35,15 +38,29 @@ pub fn resolve_cask(token: &str, cask: &Value) -> Result<ResolvedCask, Error> {
     let artifact_source = variation
         .filter(|v| v.get("artifacts").is_some_and(Value::is_array))
         .unwrap_or(cask);
-    if let Some(kind) = artifact_types(artifact_source)
-        .find(|&kind| matches!(kind, "pkg" | "preflight_steps" | "postflight_steps"))
+    let sources = binary_entries(artifact_source)
+        .filter_map(|entry| entry.as_str().or_else(|| entry.get(0)?.as_str()))
+        .collect::<HashSet<_>>();
+    let unsupported = artifact_entries(artifact_source).find(|&(kind, value)| match kind {
+        "pkg" | "preflight_steps" => true,
+        "postflight_steps" => !only_binary_permissions(value, &sources),
+        _ => false,
+    });
+    if let Some((kind, _)) = unsupported {
+        return Err(unsupported_cask(
+            token,
+            &format!("requires an unsupported '{kind}' artifact"),
+        ));
+    }
+
+    if sources
+        .iter()
+        .any(|path| path.starts_with("$APPDIR") || Path::new(path).is_absolute())
     {
-        return Err(Error::InvalidArgument {
-            message: format!(
-                "cask '{token}' requires an unsupported '{kind}' artifact. \
-                 Use Homebrew's 'brew install --cask {token}' instead"
-            ),
-        });
+        return Err(unsupported_cask(
+            token,
+            "has an unsupported binary source path",
+        ));
     }
 
     if sha256 == "no_check" {
@@ -52,20 +69,20 @@ pub fn resolve_cask(token: &str, cask: &Value) -> Result<ResolvedCask, Error> {
         });
     }
 
-    let binaries = parse_binary_artifacts(cask)?;
+    let binaries = parse_binary_artifacts(artifact_source)?;
     if binaries.is_empty() {
-        let types: Vec<_> = artifact_types(cask).collect();
+        let types: Vec<_> = artifact_entries(artifact_source)
+            .map(|(kind, _)| kind)
+            .collect();
         let found = if types.is_empty() {
             "none".to_string()
         } else {
             types.join(", ")
         };
-        return Err(Error::InvalidArgument {
-            message: format!(
-                "cask '{token}' has no binary artifacts (found: {found}); \
-                 only casks with 'binary' artifacts are currently supported"
-            ),
-        });
+        return Err(unsupported_cask(
+            token,
+            &format!("has no binary artifacts (found: {found})"),
+        ));
     }
 
     Ok(ResolvedCask {
@@ -76,6 +93,14 @@ pub fn resolve_cask(token: &str, cask: &Value) -> Result<ResolvedCask, Error> {
         sha256,
         binaries,
     })
+}
+
+fn unsupported_cask(token: &str, reason: &str) -> Error {
+    Error::InvalidArgument {
+        message: format!(
+            "cask '{token}' {reason}. Use Homebrew's 'brew install --cask {token}' instead"
+        ),
+    }
 }
 
 fn required_string(value: &Value, field: &str) -> Result<String, Error> {
@@ -127,37 +152,68 @@ fn preferred_variation_keys() -> &'static [&'static str] {
     }
 }
 
-fn artifact_types(cask: &Value) -> impl Iterator<Item = &str> {
+fn artifact_entries(cask: &Value) -> impl Iterator<Item = (&str, &Value)> {
     cask.get("artifacts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|a| a.as_object())
-        .flat_map(|obj| obj.keys())
-        .map(String::as_str)
+        .flat_map(|obj| obj.iter())
+        .map(|(kind, value)| (kind.as_str(), value))
+}
+
+fn only_binary_permissions(groups: &Value, sources: &HashSet<&str>) -> bool {
+    fn all(value: &Value, check: impl Fn(&Value) -> bool) -> bool {
+        value
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(check))
+    }
+
+    // Both staging paths already make binaries executable.
+    all(groups, |group| {
+        all(&group["steps"], |step| {
+            step["type"] == "set_permissions"
+                && matches!(step["permissions"].as_str(), Some("0755" | "+x"))
+                && all(&step["paths"], |path| {
+                    path["base"] == "staged_path"
+                        && path["path"].as_str().is_some_and(|p| sources.contains(p))
+                })
+        })
+    })
+}
+
+fn binary_entries(cask: &Value) -> impl Iterator<Item = &Value> {
+    artifact_entries(cask)
+        .filter(|(kind, _)| *kind == "binary")
+        .filter_map(|(_, value)| {
+            let entries = value.as_array()?.as_slice();
+            // Homebrew also publishes a single renamed binary without the outer list.
+            if let [Value::String(source), Value::Object(options)] = entries
+                && options.len() == 1
+                && let Some(Value::String(target)) = options.get("target")
+                && Path::new(source).file_name().is_some()
+                && Path::new(target).file_name().is_some()
+            {
+                return Some(std::slice::from_ref(value));
+            }
+            Some(entries)
+        })
+        .flatten()
 }
 
 fn parse_binary_artifacts(cask: &Value) -> Result<Vec<CaskBinary>, Error> {
-    let mut binaries = Vec::new();
-    let artifacts = cask
-        .get("artifacts")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::InvalidArgument {
+    if !cask.get("artifacts").is_some_and(Value::is_array) {
+        return Err(Error::InvalidArgument {
             message: "failed to parse cask JSON: missing artifacts array".to_string(),
-        })?;
-
-    for artifact in artifacts {
-        let Some(entries) = artifact.get("binary").and_then(Value::as_array) else {
-            continue;
-        };
-
-        for entry in entries {
-            let (source, target) = parse_binary_entry(entry)?;
-            binaries.push(CaskBinary { source, target });
-        }
+        });
     }
 
-    Ok(binaries)
+    binary_entries(cask)
+        .map(|entry| {
+            let (source, target) = parse_binary_entry(entry)?;
+            Ok(CaskBinary { source, target })
+        })
+        .collect()
 }
 
 fn parse_binary_entry(entry: &Value) -> Result<(String, String), Error> {
@@ -193,7 +249,7 @@ fn parse_binary_entry(entry: &Value) -> Result<(String, String), Error> {
 }
 
 fn basename(path: &str) -> Result<String, Error> {
-    let name = std::path::Path::new(path)
+    let name = Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| Error::InvalidArgument {
@@ -245,13 +301,54 @@ mod tests {
                     ["bin/tool"],
                     ["bin/tool2", {"target": "tool-two"}]
                 ]
-            }]
+            }, { "binary": ["bin/tool3", "bin/tool4"] }]
         });
 
         let resolved = resolve_cask("test", &cask).unwrap();
-        assert_eq!(resolved.binaries.len(), 2);
+        assert_eq!(resolved.binaries.len(), 4);
         assert_eq!(resolved.binaries[0].target, "tool");
         assert_eq!(resolved.binaries[1].target, "tool-two");
+        assert_eq!(resolved.binaries[2].target, "tool3");
+        assert_eq!(resolved.binaries[3].target, "tool4");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn resolve_cask_uses_the_linux_binary_target() {
+        let cask = serde_json::json!({
+            "version": "1.0.0",
+            "url": "https://example.com/neovide.zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "artifacts": [{ "binary": ["Neovide.app/Contents/MacOS/neovide"] }],
+            "variations": { "x86_64_linux": {
+                "artifacts": [{ "binary": ["neovide.AppImage", { "target": "neovide" }] }]
+            } }
+        });
+
+        let resolved = resolve_cask("neovide-app", &cask).unwrap();
+        assert_eq!(resolved.binaries.len(), 1);
+        assert_eq!(resolved.binaries[0].source, "neovide.AppImage");
+        assert_eq!(resolved.binaries[0].target, "neovide");
+    }
+
+    #[test]
+    fn resolve_cask_rejects_invalid_binary_pairs() {
+        for pair in [
+            serde_json::json!(["", { "target": "tool" }]),
+            serde_json::json!(["bin/tool", { "other": "tool" }]),
+            serde_json::json!(["bin/tool", { "target": "tool", "other": true }]),
+            serde_json::json!(["bin/tool", { "target": 42 }]),
+            serde_json::json!(["bin/tool", { "target": "" }]),
+            serde_json::json!(["bin/tool", { "target": "../tool" }]),
+        ] {
+            let cask = serde_json::json!({
+                "version": "1.0.0",
+                "url": "https://example.com/test.zip",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "artifacts": [{ "binary": pair }]
+            });
+            assert!(resolve_cask("test", &cask).is_err());
+        }
     }
 
     #[test]
@@ -278,6 +375,7 @@ mod tests {
 
         let err = resolve_cask("test", &cask).unwrap_err();
         assert!(matches!(err, Error::InvalidArgument { .. }));
+        assert!(err.to_string().contains("missing artifacts array"));
     }
 
     #[test]
@@ -297,24 +395,91 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    fn resolve_cask_allows_only_postflight_permissions_on_staged_binaries() {
+        let permission = |mode: &str, base: &str, path: &str| {
+            serde_json::json!({
+                "type": "set_permissions", "permissions": mode,
+                "paths": [{ "base": base, "path": path }]
+            })
+        };
+        let resolve = |step: Value| {
+            let cask = serde_json::json!({
+                "version": "1.0.0",
+                "url": "https://example.com/test.zip",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "artifacts": [
+                    { "postflight_steps": [{ "steps": [
+                        permission("0755", "staged_path", "tool2"), step
+                    ] }] },
+                    { "binary": [["bin/tool", { "target": "renamed" }], "tool2"] }
+                ]
+            });
+            resolve_cask("test", &cask)
+        };
+
+        assert!(resolve(permission("+x", "staged_path", "bin/tool")).is_ok());
+        let mut run = permission("+x", "staged_path", "bin/tool");
+        run["type"] = "run".into();
+        for step in [
+            run,
+            serde_json::json!({ "type": "set_permissions", "permissions": "+x", "paths": [] }),
+            permission("0644", "staged_path", "bin/tool"),
+            permission("+x", "appdir", "bin/tool"),
+            permission("+x", "staged_path", "renamed"),
+        ] {
+            let msg = resolve(step).unwrap_err().to_string();
+            assert!(msg.contains("postflight_steps"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    fn resolve_cask_rejects_app_and_absolute_binary_sources() {
+        for entry in [
+            serde_json::json!(["$APPDIR/Hex Fiend.app/Contents/Resources/hexf"]),
+            serde_json::json!(["/Applications/Tool.app/bin/tool", { "target": "tool" }]),
+            serde_json::json!([["/opt/tool", { "target": "tool" }]]),
+        ] {
+            let cask = serde_json::json!({
+                "version": "1.0.0",
+                "url": "https://example.com/test.dmg",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "artifacts": [{ "binary": ["tool"] }, { "binary": entry }]
+            });
+
+            let msg = resolve_cask("test", &cask).unwrap_err().to_string();
+            assert!(msg.contains("binary"), "got: {msg}");
+            assert!(msg.contains("brew install --cask test"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resolve_cask_checks_install_steps_for_the_selected_platform() {
+        let platform = preferred_variation_keys()[0];
         let binary = serde_json::json!([{ "binary": ["tool"] }]);
-        let with_step = serde_json::json!([{ "preflight_steps": [] }, { "binary": ["tool"] }]);
+        let with_step =
+            serde_json::json!([{ "preflight_steps": [] }, { "binary": ["other/tool"] }]);
         let mut cask = serde_json::json!({
             "version": "1.0.0",
             "url": "https://example.com/test.zip",
             "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "artifacts": binary,
-            "variations": { "x86_64_linux": { "artifacts": with_step } }
+            "variations": { (platform): { "artifacts": with_step } }
         });
 
         let msg = resolve_cask("test", &cask).unwrap_err().to_string();
         assert!(msg.contains("preflight_steps"), "got: {msg}");
 
         cask["artifacts"] = with_step;
-        cask["variations"]["x86_64_linux"]["artifacts"] = binary;
-        assert!(resolve_cask("test", &cask).is_ok());
+        cask["variations"][platform]["artifacts"] = binary;
+        assert_eq!(
+            resolve_cask("test", &cask).unwrap().binaries[0].source,
+            "tool"
+        );
+
+        cask["variations"][platform]["artifacts"] = serde_json::json!([{ "font": ["Tool.ttf"] }]);
+        let msg = resolve_cask("test", &cask).unwrap_err().to_string();
+        assert!(msg.contains("found: font"), "got: {msg}");
     }
 
     #[test]
@@ -335,5 +500,6 @@ mod tests {
         assert!(msg.contains("no binary artifacts"), "got: {msg}");
         assert!(msg.contains("app"), "got: {msg}");
         assert!(msg.contains("zap"), "got: {msg}");
+        assert!(msg.contains("brew install --cask ghostty"), "got: {msg}");
     }
 }
