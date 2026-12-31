@@ -18,13 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - openssl@3 builds from source (`zb install -s openssl@3`). The formula shim now has the Homebrew helpers its install uses: `which`, the `formula_opt_*` path helpers, `Hardware::CPU.arch`, `build.bottle?`, `pkgetc`, `on_macos` and `on_linux` inside methods, the `FileUtils` methods such as `touch`, and Pathname values in `ENV`. It needs Ruby 3 or newer on PATH: on a Mac with only the system Ruby 2.6 the formula still does not parse ([#404](https://github.com/zerobrewhq/zerobrew/issues/404))
+- `zb upgrade` lists each package with its installed and new versions before progress bars start. This keeps package names visible in pipes and CI logs and prevents duplicate step lines from interleaving with the bars ([#492](https://github.com/zerobrewhq/zerobrew/issues/492), [#521](https://github.com/zerobrewhq/zerobrew/pull/521))
 - Running `zb` with no arguments now shows the help when `ZEROBREW_ROOT` or `ZEROBREW_AUTO_INIT` is set, as it is after `zb init`, instead of a missing-subcommand error ([#357](https://github.com/zerobrewhq/zerobrew/issues/357), [#479](https://github.com/zerobrewhq/zerobrew/pull/479))
 - `zb doctor` no longer reports packages built from source as stale store refs that are `not on disk`, and `zb doctor --repair` no longer fails to clear them. A source build goes straight into the Cellar, so it has no store entry to find. Refcount mismatches on source builds are still reported and repaired ([#483](https://github.com/zerobrewhq/zerobrew/issues/483), [#484](https://github.com/zerobrewhq/zerobrew/pull/484))
 - `zb migrate` no longer stops before migrating anything when one installed Homebrew formula has been removed from homebrew-core, such as `python@3.8`. Formulae `brew info` cannot find are skipped and listed, and the rest are migrated ([#502](https://github.com/zerobrewhq/zerobrew/issues/502), [#505](https://github.com/zerobrewhq/zerobrew/pull/505))
+- The in-process CA bundle build knows the post-install script in the rebuilt ca-certificates 2026-12-03 bottle. The script now checks certificates in parallel and writes the same bundle, so installing it went back to running the script until its hash was added ([#532](https://github.com/zerobrewhq/zerobrew/pull/532))
 
 ### Security
 - Update `zstd` to 0.14.3, with `zstd-safe` 8.2.0 and `zstd-sys` 2.1.2, for RUSTSEC-2026-0391, 0398, 0403 and 0410. zerobrew only uses the streaming decoder, on bottles and sources it has checksummed ([#485](https://github.com/zerobrewhq/zerobrew/pull/485))
 - Update `rusqlite` to 0.41, which bundles SQLite 3.54.1 through `libsqlite3-sys` 0.39.1, for RUSTSEC-2026-0459, and `url` to 2.5.9 for RUSTSEC-2026-0592 ([#509](https://github.com/zerobrewhq/zerobrew/pull/509))
+- Update `serde_json` to 1.0.158 for RUSTSEC-2026-0649, 0650 and 0659 ([#536](https://github.com/zerobrewhq/zerobrew/pull/536))
 
 ## [0.4.2] - 2026-10-21
 
