@@ -16,6 +16,7 @@ on:
       - 'Cargo.lock'
       - 'install.sh'
       - '.github/workflows/test.yml'
+  merge_group:
 
 jobs:
   test:
