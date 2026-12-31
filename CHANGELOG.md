@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-31
+
 ### Added
 - `zb self-update` updates a standalone install to the latest release without rerunning the installer. It downloads the release binaries for the platform, as the installer picks them, checks each against the release's `SHA256SUMS` before replacing anything, and swaps `zb`, plus `zbx` and `zb-brew` when they are installed beside it, by renaming a file written next to each, `zb` last so a rerun finishes an interrupted update. Nothing is replaced unless the new `zb --version` runs. Man pages the installer wrote are regenerated with the new `zb man`. Shell configuration is not touched. It does nothing when the running version is the latest release or newer (`0.4.0+dev` and `0.5.0-dev` builds included), or when a version cannot be parsed, and refuses a `zb` in a Homebrew Cellar ([#472](https://github.com/zerobrewhq/zerobrew/issues/472))
 - `zb install --cask <token>` installs supported binary casks using Homebrew-style syntax. The opt-in `brew` entrypoint accepts `brew install --cask`, too. Existing `cask:<token>` and `homebrew/cask/<token>` forms still work, and cask artifact support is unchanged ([#486](https://github.com/zerobrewhq/zerobrew/issues/486))
@@ -258,7 +260,8 @@ To get an idea of the initial features zerobrew supports, take a look at the [RE
 
 See the [full commit history](https://github.com/zerobrewhq/zerobrew/commits/v0.1.1) for more details.
 
-[Unreleased]: https://github.com/zerobrewhq/zerobrew/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/zerobrewhq/zerobrew/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/zerobrewhq/zerobrew/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/zerobrewhq/zerobrew/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/zerobrewhq/zerobrew/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/zerobrewhq/zerobrew/compare/v0.3.5...v0.4.0
