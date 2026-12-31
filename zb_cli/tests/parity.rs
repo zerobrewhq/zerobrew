@@ -462,6 +462,18 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// Formulae too big for the keg comparison whose links are still checked.
+/// `kegs` lists only the ones that matter here, not every dependency.
+const LINK_ONLY: &[Case] = &[
+    // A `Frameworks` directory: `Python.framework` and `Versions` are
+    // created, and the version is linked into them.
+    Case {
+        formula: "python@3.14",
+        kegs: &["python@3.14"],
+        needs_default_prefix: true,
+    },
+];
+
 fn case(formula: &str) -> &'static Case {
     CASES
         .iter()
@@ -704,7 +716,7 @@ fn links_into(prefix: &Path, keg: &Path) -> BTreeMap<String, String> {
 #[test]
 fn links_match_homebrew() {
     let mut all_diffs = Vec::new();
-    for case in CASES {
+    for case in CASES.iter().chain(LINK_ONLY) {
         let Some((brew, zb)) = install_both(case) else {
             continue;
         };
