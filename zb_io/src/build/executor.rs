@@ -1135,4 +1135,260 @@ end
         assert!(prefix.join("etc/foo/certs/.keepme").is_file());
         assert!(prefix.join("etc/foo/private/.keepme").is_file());
     }
+
+    #[tokio::test]
+    async fn run_build_mkdir_with_block_chdirs_into_new_directory() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+
+        // FileUtils.mkdir ignores a block, so `mkdir "build" do ... end`
+        // (cmusfm, pax, sigrok-cli) used to skip the block entirely and
+        // record an empty keg as installed.
+        let formula = r##"
+class Foo < Formula
+  def install
+    before = Dir.pwd
+    mkdir "build" do
+      raise "not in build: #{Dir.pwd}" unless Dir.pwd == File.join(before, "build")
+      raise "buildpath moved" unless buildpath.to_s == before
+      File.write("inside.txt", "built")
+    end
+    raise "cwd not restored" unless Dir.pwd == before
+    raise "block file missing" unless File.read("build/inside.txt") == "built"
+
+    mkdir "deep/nested/dir"
+    raise "parents not created" unless File.directory?("deep/nested/dir")
+
+    mkdir(buildpath + "abs") do
+      File.write("abs.txt", "abs")
+    end
+    raise "absolute mkdir failed" unless File.read("abs/abs.txt") == "abs"
+
+    File.write(prefix + "ok", "ok")
+  end
+end
+"##;
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, formula)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(source_root.join("build/inside.txt")).unwrap(),
+            "built"
+        );
+        let ok = prefix.join("Cellar").join("foo").join("1.0.0").join("ok");
+        assert_eq!(std::fs::read_to_string(ok).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn run_build_etc_and_pkgetc_install_writes_default_over_user_config() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(source_root.join("conf.d")).unwrap();
+        std::fs::write(source_root.join("foo.conf"), "new config\n").unwrap();
+        std::fs::write(source_root.join("same.conf"), "same\n").unwrap();
+        std::fs::write(source_root.join("fresh.conf"), "fresh\n").unwrap();
+        std::fs::write(source_root.join("default.ini"), "new ini\n").unwrap();
+        std::fs::write(source_root.join("tool.conf"), "new tool\n").unwrap();
+        std::fs::write(source_root.join("conf.d/a.conf"), "new a\n").unwrap();
+
+        let formula = r##"
+class Foo < Formula
+  def install
+    (etc + "foo.conf").write("user config\n")
+    (etc + "same.conf").write("same\n")
+    (etc + "conf.d" + "a.conf").write("user a\n")
+    etc.install "foo.conf", "same.conf", "fresh.conf", "conf.d"
+
+    (pkgetc + "foo.ini").write("user ini\n")
+    pkgetc.install "default.ini" => "foo.ini"
+    pkgetc.install "fresh.conf"
+
+    (bin + "tool.conf").write("old tool\n")
+    bin.install "tool.conf"
+  end
+end
+"##;
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, formula)
+            .await
+            .unwrap();
+
+        // A different existing config is kept; the new one lands beside it.
+        let etc = prefix.join("etc");
+        assert_eq!(
+            std::fs::read_to_string(etc.join("foo.conf")).unwrap(),
+            "user config\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(etc.join("foo.conf.default")).unwrap(),
+            "new config\n"
+        );
+        // An identical existing config gets no .default, and neither does
+        // a file that was not there before.
+        assert_eq!(
+            std::fs::read_to_string(etc.join("same.conf")).unwrap(),
+            "same\n"
+        );
+        assert!(!etc.join("same.conf.default").exists());
+        assert_eq!(
+            std::fs::read_to_string(etc.join("fresh.conf")).unwrap(),
+            "fresh\n"
+        );
+        assert!(!etc.join("fresh.conf.default").exists());
+        // Directory sources are protected inside the subdirectory too.
+        assert_eq!(
+            std::fs::read_to_string(etc.join("conf.d/a.conf")).unwrap(),
+            "user a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(etc.join("conf.d/a.conf.default")).unwrap(),
+            "new a\n"
+        );
+        // pkgetc behaves the same, including the renamed (hash) form.
+        let pkgetc = etc.join("foo");
+        assert_eq!(
+            std::fs::read_to_string(pkgetc.join("foo.ini")).unwrap(),
+            "user ini\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkgetc.join("foo.ini.default")).unwrap(),
+            "new ini\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkgetc.join("fresh.conf")).unwrap(),
+            "fresh\n"
+        );
+        assert!(!pkgetc.join("fresh.conf.default").exists());
+        // Outside etc/pkgetc, install still overwrites as before.
+        let keg_bin = prefix.join("Cellar/foo/1.0.0/bin");
+        assert_eq!(
+            std::fs::read_to_string(keg_bin.join("tool.conf")).unwrap(),
+            "new tool\n"
+        );
+        assert!(!keg_bin.join("tool.conf.default").exists());
+    }
+
+    #[tokio::test]
+    async fn run_build_env_compiler_helpers() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+
+        let formula = r##"
+class Foo < Formula
+  def install
+    ENV.delete("CC")
+    raise "cc fallback: #{ENV.cc.inspect}" unless ENV.cc == "cc"
+    ENV["CC"] = ""
+    raise "empty cc fallback: #{ENV.cc.inspect}" unless ENV.cc == "cc"
+    ENV["CC"] = "my-cc"
+    raise "cc from env" unless ENV.cc == "my-cc"
+
+    ENV["CFLAGS"] = "-O2"
+    ENV["CPPFLAGS"] = "-I/opt/include"
+    ENV["LDFLAGS"] = "-L/opt/lib"
+    raise "cflags" unless ENV.cflags == "-O2"
+    raise "cppflags" unless ENV.cppflags == "-I/opt/include"
+    raise "ldflags" unless ENV.ldflags == "-L/opt/lib"
+
+    %w[CFLAGS CPPFLAGS LDFLAGS].each { |key| ENV.delete(key) }
+    flags = [ENV.cflags, ENV.cppflags, ENV.ldflags]
+    raise "flags default to empty: #{flags.inspect}" unless flags == ["", "", ""]
+
+    File.write(prefix + "ok", "ok")
+  end
+end
+"##;
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, formula)
+            .await
+            .unwrap();
+
+        let ok = prefix.join("Cellar").join("foo").join("1.0.0").join("ok");
+        assert_eq!(std::fs::read_to_string(ok).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn run_build_buildpath_stays_put_inside_resource_stage() {
+        let Some(ruby) = find_ruby().await.ok() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source_root = tmp.path().join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+
+        let resource_dir = tmp.path().join("resource_content");
+        std::fs::create_dir_all(&resource_dir).unwrap();
+        std::fs::write(resource_dir.join("file.txt"), "resource-bytes").unwrap();
+
+        let archive = tmp.path().join("resource.tar.gz");
+        std::process::Command::new("tar")
+            .args([
+                "czf",
+                archive.to_str().unwrap(),
+                "-C",
+                tmp.path().to_str().unwrap(),
+                "resource_content",
+            ])
+            .status()
+            .unwrap()
+            .success()
+            .then_some(())
+            .expect("tar failed to create resource archive");
+
+        let resource_url = file_url(&archive);
+        let resource_sha = sha256_hex_file(&archive);
+        let formula = format!(
+            r#"
+class Foo < Formula
+  resource "dep" do
+    url "{resource_url}"
+    sha256 "{resource_sha}"
+  end
+
+  def install
+    before = buildpath
+    resource("dep").stage do |_r|
+      raise "buildpath moved into resource: #{{buildpath}}" unless buildpath == before
+      raise "expected to be in the resource dir" if Dir.pwd == before.to_s
+      File.write(buildpath + "from-resource.txt", File.read("file.txt"))
+    end
+    raise "cwd not restored" unless Dir.pwd == before.to_s
+    File.write(prefix + "ok", "ok")
+  end
+end
+"#
+        );
+
+        let prefix = tmp.path().join("prefix");
+        run_shim_formula(&ruby, &source_root, &prefix, &formula)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(source_root.join("from-resource.txt")).unwrap(),
+            "resource-bytes"
+        );
+        let ok = prefix.join("Cellar").join("foo").join("1.0.0").join("ok");
+        assert_eq!(std::fs::read_to_string(ok).unwrap(), "ok");
+    }
 }

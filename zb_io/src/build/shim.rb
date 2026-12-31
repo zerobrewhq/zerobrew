@@ -49,6 +49,11 @@ FORMULA_VERSION = ENV.fetch("ZEROBREW_FORMULA_VERSION")
 FORMULA_FILE = ENV.fetch("ZEROBREW_FORMULA_FILE")
 INSTALLED_DEPS = JSON.parse(ENV.fetch("ZEROBREW_INSTALLED_DEPS", "{}"))
 
+# The executor starts the shim in the formula's source root. Capture it now,
+# before the formula loads: buildpath must stay that directory even inside
+# `cd` blocks and `resource(...).stage`, which chdir elsewhere.
+ZEROBREW_BUILDPATH = Pathname.new(Dir.pwd)
+
 module OS
   def self.mac?
     RUBY_PLATFORM.include?("darwin")
@@ -212,6 +217,26 @@ module Homebrew
       FileUtils.mkdir_p(path.to_s)
       prepend(key, path, ":")
     end
+
+    # Homebrew extend/ENV.rb compiler accessors. build_env does not set CC,
+    # so cc falls back to the system compiler driver; the flag accessors
+    # return "" when unset so formulas can split/interpolate them safely.
+    def cc
+      value = self["CC"]
+      value.nil? || value.empty? ? "cc" : value
+    end
+
+    def cflags
+      self["CFLAGS"] || ""
+    end
+
+    def cppflags
+      self["CPPFLAGS"] || ""
+    end
+
+    def ldflags
+      self["LDFLAGS"] || ""
+    end
   end
 end
 ENV.extend(Homebrew::EnvExtension)
@@ -311,6 +336,43 @@ class Pathname
   # Homebrew extend/pathname.rb: lets formulas pass a Pathname where Ruby
   # wants a String, e.g. ENV["PERL"] = formula_opt_bin("perl")/"perl".
   alias to_str to_s
+
+  # Homebrew extend/pathname.rb InstallRenamed, extended onto etc and
+  # pkgetc: installing a config file the user already has, with different
+  # contents, writes "<name>.default" instead of overwriting theirs. An
+  # identical existing file is installed as usual, with no .default.
+  module InstallRenamed
+    def install(*sources)
+      sources.flatten.each do |src|
+        if src.is_a?(Hash)
+          src.each { |from, to| install_renamed(from, to) }
+        else
+          src = Pathname.new(src) unless src.is_a?(Pathname)
+          install_renamed(src, src.basename)
+        end
+      end
+    end
+
+    private
+
+    def install_renamed(from, to)
+      from = Pathname.new(from) unless from.is_a?(Pathname)
+      destination = self + to.to_s
+      if from.directory?
+        FileUtils.mkdir_p(destination.to_s)
+        Dir.children(from.to_s).each do |child|
+          destination.extend(InstallRenamed).install(from + child)
+        end
+        return
+      end
+      if destination.file? && from.file? &&
+         !FileUtils.identical?(from.to_s, destination.to_s)
+        destination = Pathname.new("#{destination}.default")
+      end
+      FileUtils.mkdir_p(destination.dirname.to_s)
+      FileUtils.cp(from.to_s, destination.to_s)
+    end
+  end
 
   def install(*sources)
     sources.flatten.each do |src|
@@ -523,21 +585,26 @@ class Formula
     StagedResource.new(res_info[:url], res_info[:sha256])
   end
 
+  # Homebrew Formula#etc is extended with InstallRenamed, so installing a
+  # config file never overwrites a different one the user already has.
   def etc
-    Pathname.new(ZEROBREW_PREFIX) + "etc"
+    (Pathname.new(ZEROBREW_PREFIX) + "etc").extend(Pathname::InstallRenamed)
   end
 
-  # Homebrew Formula#pkgetc: etc with the formula name, e.g. etc/openssl@3.
+  # Homebrew Formula#pkgetc: etc with the formula name, e.g. etc/openssl@3,
+  # likewise extended with InstallRenamed (Pathname#+ drops the extension).
   def pkgetc
-    etc + name
+    (etc + name).extend(Pathname::InstallRenamed)
   end
 
   def var
     Pathname.new(ZEROBREW_PREFIX) + "var"
   end
 
+  # Homebrew Formula#buildpath: the formula's build directory, fixed for
+  # the whole install, not wherever the formula has chdir'd to.
   def buildpath
-    Pathname.new(Dir.pwd)
+    ZEROBREW_BUILDPATH
   end
 
   def testpath
@@ -648,6 +715,15 @@ class Formula
     dir = dir.respond_to?(:to_path) ? dir.to_path : dir.to_s
     puts "==> cd #{dir}"
     block_given? ? Dir.chdir(dir, &block) : Dir.chdir(dir)
+  end
+
+  # Homebrew Formula#mkdir overrides FileUtils.mkdir (which silently
+  # ignores a block): create the directory, parents included, and chdir
+  # into it for the block when one is given.
+  def mkdir(name, &block)
+    path = name.is_a?(Pathname) ? name : Pathname.new(name)
+    FileUtils.mkdir_p(path.to_s)
+    cd(path, &block) if block_given?
   end
 
   def mv(*sources, **options)
