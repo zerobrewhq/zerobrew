@@ -7,7 +7,15 @@ use zb_core::{ConflictedLink, Error};
 /// Keg directories linked into the prefix. Like Homebrew, `libexec` is not
 /// linked: it holds files private to a keg, like the Python formulae's
 /// unversioned `python` and `pip`, which would collide across versions.
-const LINK_DIRS: &[&str] = &["bin", "sbin", "lib", "include", "share", "etc"];
+const LINK_DIRS: &[&str] = &[
+    "bin",
+    "sbin",
+    "lib",
+    "include",
+    "share",
+    "etc",
+    "Frameworks",
+];
 
 /// Directories older versions of zerobrew linked. Still unlinked, so those
 /// links are cleaned up on uninstall and upgrade.
@@ -139,6 +147,18 @@ fn dir_mode(top: &str, rel: &str) -> DirMode {
             DirMode::Mkpath
         }
         "lib" => DirMode::Link,
+        // Homebrew's `[^/]*\.framework(/Versions)?$`: the bundle and its
+        // `Versions` are created so several kegs can link a version into one
+        // framework. Unlinking removes them only once they're empty.
+        "Frameworks"
+            if rel.ends_with(".framework")
+                || rel
+                    .strip_suffix("/Versions")
+                    .is_some_and(|bundle| bundle.ends_with(".framework")) =>
+        {
+            DirMode::Mkpath
+        }
+        "Frameworks" => DirMode::Link,
         _ => DirMode::Mkpath,
     }
 }
@@ -278,8 +298,10 @@ impl Linker {
         fs::create_dir_all(&bin_dir)?;
         fs::create_dir_all(&opt_dir)?;
 
+        // `Frameworks` is created when a keg first links into it, so Linux
+        // prefixes don't get an empty one.
         for dir in LINK_DIRS {
-            if *dir != "bin" {
+            if *dir != "bin" && *dir != "Frameworks" {
                 fs::create_dir_all(prefix.join(dir))?;
             }
         }
@@ -553,7 +575,9 @@ impl Linker {
                     continue;
                 }
 
-                if dst_is_dir || mode == DirMode::Mkpath {
+                // Homebrew links a keg entry that is itself a symlink as is,
+                // like Qt's `Frameworks/QtCore.framework -> ../lib/...`.
+                if dst_is_dir || (mode == DirMode::Mkpath && !src_path.is_symlink()) {
                     linked.extend(Self::link_recursive(&src_path, &dst_path, top, &entry_rel)?);
                     continue;
                 }
@@ -919,6 +943,115 @@ mod tests {
         linker.link_keg(&keg).unwrap();
 
         assert!(tmp.path().join("sbin/php-fpm").is_symlink());
+    }
+
+    /// A keg shaped like a python@3.x bottle's `Frameworks/Python.framework`.
+    /// The default Python also ships the bundle's top-level links and
+    /// `Versions/Current`; the other versions remove them so they can share
+    /// the framework.
+    fn setup_framework_keg(tmp: &TempDir, version: &str, with_top_links: bool) -> PathBuf {
+        let keg = tmp
+            .path()
+            .join(format!("cellar/python@{version}/{version}.0"));
+        let framework = keg.join("Frameworks/Python.framework");
+        let versioned = framework.join("Versions").join(version);
+        fs::create_dir_all(versioned.join("Headers")).unwrap();
+        fs::write(versioned.join("Python"), version).unwrap();
+        fs::write(versioned.join("Headers/Python.h"), version).unwrap();
+        if with_top_links {
+            std::os::unix::fs::symlink(version, framework.join("Versions/Current")).unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Python", framework.join("Python"))
+                .unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Headers", framework.join("Headers"))
+                .unwrap();
+        }
+        keg
+    }
+
+    /// Homebrew creates `Foo.framework` and `Foo.framework/Versions` and links
+    /// everything below them. See
+    /// https://github.com/zerobrewhq/zerobrew/issues/414
+    #[test]
+    fn links_frameworks() {
+        let tmp = TempDir::new().unwrap();
+        let keg = setup_framework_keg(&tmp, "3.13", true);
+        let linker = Linker::new(tmp.path()).unwrap();
+        assert!(!tmp.path().join("Frameworks").exists());
+        linker.link_keg(&keg).unwrap();
+
+        let framework = tmp.path().join("Frameworks/Python.framework");
+        for dir in [&framework, &framework.join("Versions")] {
+            assert!(dir.is_dir() && !dir.is_symlink(), "{}", dir.display());
+        }
+        for link in ["Versions/3.13", "Versions/Current", "Python", "Headers"] {
+            assert!(framework.join(link).is_symlink(), "{link}");
+        }
+        assert_eq!(fs::read(framework.join("Python")).unwrap(), b"3.13");
+        assert!(framework.join("Headers/Python.h").is_file());
+
+        linker.unlink_keg(&keg).unwrap();
+        assert!(!framework.exists());
+    }
+
+    #[test]
+    fn unlinking_one_keg_leaves_a_shared_framework_intact() {
+        let tmp = TempDir::new().unwrap();
+        let default_keg = setup_framework_keg(&tmp, "3.13", true);
+        let other_keg = setup_framework_keg(&tmp, "3.12", false);
+        let linker = Linker::new(tmp.path()).unwrap();
+        linker.link_keg(&default_keg).unwrap();
+        linker.link_keg(&other_keg).unwrap();
+
+        let framework = tmp.path().join("Frameworks/Python.framework");
+        assert!(framework.join("Versions/3.13").is_symlink());
+        assert!(framework.join("Versions/3.12").is_symlink());
+
+        linker.unlink_keg(&default_keg).unwrap();
+        for gone in ["Versions/3.13", "Versions/Current", "Python", "Headers"] {
+            assert!(framework.join(gone).symlink_metadata().is_err(), "{gone}");
+        }
+        assert_eq!(
+            fs::read(framework.join("Versions/3.12/Python")).unwrap(),
+            b"3.12"
+        );
+
+        linker.unlink_keg(&other_keg).unwrap();
+        assert!(!framework.exists());
+    }
+
+    /// Qt bottles ship `Frameworks/QtCore.framework -> ../lib/QtCore.framework`.
+    /// Homebrew links a symlinked entry as is, so the prefix gets one link
+    /// rather than a `QtCore.framework` directory filled with links.
+    #[test]
+    fn links_a_symlinked_framework_as_one_link() {
+        let tmp = TempDir::new().unwrap();
+        let keg = tmp.path().join("cellar/qtbase/6.10.0");
+        let lib_framework = keg.join("lib/QtCore.framework");
+        fs::create_dir_all(lib_framework.join("Versions/A/Headers")).unwrap();
+        fs::write(lib_framework.join("Versions/A/QtCore"), "qt").unwrap();
+        std::os::unix::fs::symlink("A", lib_framework.join("Versions/Current")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/QtCore", lib_framework.join("QtCore"))
+            .unwrap();
+        fs::create_dir_all(keg.join("Frameworks")).unwrap();
+        std::os::unix::fs::symlink(
+            "../lib/QtCore.framework",
+            keg.join("Frameworks/QtCore.framework"),
+        )
+        .unwrap();
+
+        let linker = Linker::new(tmp.path()).unwrap();
+        linker.link_keg(&keg).unwrap();
+
+        let framework = tmp.path().join("Frameworks/QtCore.framework");
+        assert!(framework.is_symlink());
+        assert_eq!(
+            fs::read_link(&framework).unwrap(),
+            keg.join("Frameworks/QtCore.framework")
+        );
+        assert_eq!(fs::read(framework.join("QtCore")).unwrap(), b"qt");
+
+        linker.unlink_keg(&keg).unwrap();
+        assert!(framework.symlink_metadata().is_err());
     }
 
     /// Homebrew links `include/<pkg>` and `share/doc/<pkg>` as one symlink
