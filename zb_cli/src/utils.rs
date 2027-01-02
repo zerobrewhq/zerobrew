@@ -173,25 +173,57 @@ pub fn get_prefix_path(cli_prefix: Option<PathBuf>, root: &Path) -> PathBuf {
     }
 
     let env_prefix = std::env::var_os("ZEROBREW_PREFIX").map(PathBuf::from);
-    get_prefix_path_for_os(env_prefix, root, cfg!(target_os = "macos"))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    get_prefix_path_for_os(env_prefix, root, cfg!(target_os = "macos"), home.as_deref())
 }
 
-fn get_prefix_path_for_os(env_prefix: Option<PathBuf>, root: &Path, is_macos: bool) -> PathBuf {
+fn get_prefix_path_for_os(
+    env_prefix: Option<PathBuf>,
+    root: &Path,
+    is_macos: bool,
+    home: Option<&Path>,
+) -> PathBuf {
     if let Some(prefix) = env_prefix
         && !(is_macos && is_legacy_macos_default_prefix(&prefix, root))
     {
         return prefix;
     }
 
-    default_prefix_for_os(root, is_macos)
+    default_prefix_for_os(root, is_macos, home)
 }
 
-fn default_prefix_for_os(root: &Path, is_macos: bool) -> PathBuf {
+fn default_prefix_for_os(root: &Path, is_macos: bool, home: Option<&Path>) -> PathBuf {
     if is_macos {
         root.to_path_buf()
+    } else if let Some(home) = home.filter(|home| home.is_absolute()) {
+        short_home_dir(home).join(".zb")
     } else {
         root.join("prefix")
     }
+}
+
+/// The shortest path to `home`, preferring `/home/<user>` when it names the
+/// same directory as `home` (e.g. `$HOME=/var/home/<user>` on ostree/bootc
+/// systems).
+fn short_home_dir(home: &Path) -> PathBuf {
+    short_home_dir_under(home, Path::new("/home"))
+}
+
+fn short_home_dir_under(home: &Path, home_root: &Path) -> PathBuf {
+    let Some(name) = home.file_name() else {
+        return home.to_path_buf();
+    };
+    let candidate = home_root.join(name);
+    if candidate.as_os_str().len() < home.as_os_str().len()
+        && let (Ok(candidate_canon), Ok(home_canon)) = (
+            std::fs::canonicalize(&candidate),
+            std::fs::canonicalize(home),
+        )
+        && candidate_canon == home_canon
+    {
+        return candidate;
+    }
+    home.to_path_buf()
 }
 
 fn is_legacy_macos_default_prefix(prefix: &Path, root: &Path) -> bool {
@@ -201,7 +233,7 @@ fn is_legacy_macos_default_prefix(prefix: &Path, root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
@@ -213,24 +245,92 @@ mod tests {
 
     use super::{
         format_formula_suggestions, get_prefix_path_for_os, normalize_cask_target,
-        normalize_formula_name, suggest_missing_formula_matches,
+        normalize_formula_name, short_home_dir_under, suggest_missing_formula_matches,
     };
 
     #[test]
     fn macos_default_prefix_is_root() {
         let root = PathBuf::from("/opt/zerobrew");
 
-        assert_eq!(get_prefix_path_for_os(None, &root, true), root);
+        assert_eq!(get_prefix_path_for_os(None, &root, true, None), root);
     }
 
     #[test]
-    fn linux_default_prefix_is_root_prefix() {
+    fn linux_default_prefix_is_short_zb_dir() {
         let root = PathBuf::from("/home/user/.local/share/zerobrew");
 
         assert_eq!(
-            get_prefix_path_for_os(None, &root, false),
+            get_prefix_path_for_os(None, &root, false, Some(Path::new("/home/user"))),
+            PathBuf::from("/home/user/.zb")
+        );
+    }
+
+    #[test]
+    fn linux_default_prefix_falls_back_to_root_prefix_without_home() {
+        let root = PathBuf::from("/opt/zerobrew");
+
+        assert_eq!(
+            get_prefix_path_for_os(None, &root, false, None),
             root.join("prefix")
         );
+    }
+
+    #[test]
+    fn linux_default_prefix_falls_back_for_relative_home() {
+        let root = PathBuf::from("/opt/zerobrew");
+
+        for home in [Path::new(""), Path::new("relative/home")] {
+            assert_eq!(
+                get_prefix_path_for_os(None, &root, false, Some(home)),
+                root.join("prefix")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_home_dir_prefers_home_alias_when_it_is_the_same_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let home_root = tmp.path().join("home");
+        let real_home = tmp.path().join("var/home/alice");
+        fs::create_dir_all(&home_root).unwrap();
+        fs::create_dir_all(&real_home).unwrap();
+        symlink(&real_home, home_root.join("alice")).unwrap();
+
+        assert_eq!(
+            short_home_dir_under(&real_home, &home_root),
+            home_root.join("alice")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_home_dir_keeps_shorter_home() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("u");
+        let home_root = tmp.path().join("much-longer-home-directory");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&home_root).unwrap();
+        symlink(&home, home_root.join("u")).unwrap();
+
+        assert_eq!(short_home_dir_under(&home, &home_root), home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_home_dir_keeps_home_when_alias_differs() {
+        let tmp = TempDir::new().unwrap();
+        let home_root = tmp.path().join("home");
+        let real_home = tmp.path().join("var/home/alice");
+        fs::create_dir_all(&home_root).unwrap();
+        fs::create_dir_all(&real_home).unwrap();
+        fs::create_dir(home_root.join("alice")).unwrap();
+
+        assert_eq!(short_home_dir_under(&real_home, &home_root), real_home);
     }
 
     #[test]
@@ -238,7 +338,7 @@ mod tests {
         let root = PathBuf::from("/opt/zerobrew");
 
         assert_eq!(
-            get_prefix_path_for_os(Some(root.join("prefix")), &root, true),
+            get_prefix_path_for_os(Some(root.join("prefix")), &root, true, None),
             root
         );
     }
@@ -249,7 +349,7 @@ mod tests {
         let custom = PathBuf::from("/zb");
 
         assert_eq!(
-            get_prefix_path_for_os(Some(custom.clone()), &root, true),
+            get_prefix_path_for_os(Some(custom.clone()), &root, true, None),
             custom
         );
     }
@@ -260,7 +360,12 @@ mod tests {
         let env_prefix = PathBuf::from("/tmp/zb-prefix");
 
         assert_eq!(
-            get_prefix_path_for_os(Some(env_prefix.clone()), &root, false),
+            get_prefix_path_for_os(
+                Some(env_prefix.clone()),
+                &root,
+                false,
+                Some(Path::new("/home/user"))
+            ),
             env_prefix
         );
     }

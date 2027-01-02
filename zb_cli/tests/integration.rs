@@ -481,3 +481,52 @@ fn test_handle_configure_php() {
         canon(&pecl.join(&api))
     );
 }
+
+#[test]
+fn init_rejects_relative_prefix() {
+    let t = TestEnv::new();
+    let zb = env!("CARGO_BIN_EXE_zb");
+    let output = Command::new(zb)
+        .env("HOME", t.root.path())
+        .env("SHELL", "/bin/sh")
+        .env_remove("ZDOTDIR")
+        .env("ZEROBREW_ROOT", t.root.path().join("root"))
+        .env("ZEROBREW_PREFIX", "relative-prefix")
+        .env("ZEROBREW_AUTO_INIT", "true")
+        .current_dir(t.root.path())
+        .args(["init", "--no-modify-path"])
+        .output()
+        .expect("failed to execute zb init");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("prefix must be an absolute path"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn init_defaults_linux_prefix_to_home_zb() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let t = TestEnv::new();
+    let home = t.root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let zb = env!("CARGO_BIN_EXE_zb");
+    let output = Command::new(zb)
+        .env("HOME", &home)
+        .env("SHELL", "/bin/sh")
+        .env_remove("ZDOTDIR")
+        .env_remove("ZEROBREW_PREFIX")
+        .env("ZEROBREW_ROOT", t.root.path().join("root"))
+        .env("ZEROBREW_AUTO_INIT", "true")
+        .current_dir(&home)
+        .args(["init", "--no-modify-path"])
+        .output()
+        .expect("failed to execute zb init");
+    assert_success(&output, "zb init");
+    assert!(home.join(".zb/Cellar").is_dir());
+    assert!(home.join(".zb/bin").is_dir());
+    assert!(!t.root.path().join("root/prefix").exists());
+}
