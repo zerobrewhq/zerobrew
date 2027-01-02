@@ -1,4 +1,4 @@
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -10,9 +10,12 @@ pub struct Cli {
     #[arg(long, env = "ZEROBREW_ROOT", help = "Path to zerobrew data directory")]
     pub root: Option<PathBuf>,
 
+    #[arg(skip)]
+    pub root_from_cli: bool,
+
     #[arg(
         long,
-        help = "Path to Homebrew-style prefix (overrides ZEROBREW_PREFIX)"
+        help = "Path to Homebrew-style prefix (overrides ZEROBREW_PREFIX; also sets root unless --root is passed)"
     )]
     pub prefix: Option<PathBuf>,
 
@@ -66,7 +69,11 @@ impl Cli {
             command = command.mut_args(|arg| arg.env(None));
         }
         let mut matches = command.try_get_matches_from(args)?;
-        Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut Self::command()))
+        let root_from_cli = matches.value_source("root") == Some(ValueSource::CommandLine);
+        let mut cli =
+            Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut Self::command()))?;
+        cli.root_from_cli = root_from_cli;
+        Ok(cli)
     }
 }
 
@@ -117,6 +124,23 @@ mod tests {
         let cli = Cli::try_parse_args(["zb", "-v", "list"]).unwrap();
         assert_eq!(cli.verbose, 1);
         assert!(matches!(cli.command, super::Commands::List));
+    }
+
+    #[test]
+    fn tracks_whether_root_came_from_cli() {
+        let explicit =
+            Cli::try_parse_args(["zb", "--root", "/tmp/r", "--prefix", "/tmp/p", "list"]).unwrap();
+        assert!(explicit.root_from_cli);
+
+        unsafe {
+            std::env::set_var("ZEROBREW_ROOT", "/tmp/env-r");
+        }
+        let from_env = Cli::try_parse_args(["zb", "--prefix", "/tmp/p", "list"]);
+        unsafe {
+            std::env::remove_var("ZEROBREW_ROOT");
+        }
+        let from_env = from_env.unwrap();
+        assert!(!from_env.root_from_cli);
     }
 
     #[test]
