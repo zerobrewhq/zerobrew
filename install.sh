@@ -75,7 +75,19 @@ fi
 if [[ "$(uname -s)" == "Darwin" ]]; then
     : "${ZEROBREW_PREFIX:=$ZEROBREW_ROOT}"
 else
-    : "${ZEROBREW_PREFIX:=$ZEROBREW_ROOT/prefix}"
+    # Match the CLI default: use ~/.zb, or /home/<user>/.zb when that is the
+    # same directory as $HOME and shorter (e.g. $HOME=/var/home/<user>).
+    _zb_prefix_default="$ZEROBREW_ROOT/prefix"
+    if [[ -n "${HOME:-}" && "$HOME" == /* ]]; then
+        _zb_short_home="$HOME"
+        _zb_home_alias="/home/$(basename "$HOME")"
+        if [[ "${#_zb_home_alias}" -lt "${#HOME}" && -e "$_zb_home_alias" && "$_zb_home_alias" -ef "$HOME" ]]; then
+            _zb_short_home="$_zb_home_alias"
+        fi
+        _zb_prefix_default="$_zb_short_home/.zb"
+    fi
+    : "${ZEROBREW_PREFIX:=$_zb_prefix_default}"
+    unset _zb_prefix_default _zb_short_home _zb_home_alias
 fi
 
 # Pass the actual binary destination to zb init so shell config agrees.

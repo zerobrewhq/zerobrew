@@ -50,6 +50,72 @@ pub fn is_writable(path: &Path) -> bool {
 /// prefix must be no longer than the original.  `/opt/homebrew` = 13 chars.
 const MAX_PREFIX_LEN_MACOS: usize = 13;
 
+/// Longest prefix binaries can be relocated to: the length of the Homebrew
+/// prefix bottles are built in (`/home/linuxbrew/.linuxbrew` = 26 chars on
+/// Linux, `/opt/homebrew` = 13 on Apple Silicon macOS).
+fn max_prefix_len() -> usize {
+    if cfg!(target_os = "macos") {
+        MAX_PREFIX_LEN_MACOS
+    } else {
+        zb_core::formula::bottle::default_homebrew_prefix().len()
+    }
+}
+
+/// A prefix must be absolute so the links it creates stay valid.
+pub fn validate_prefix(prefix: &Path) -> Result<(), String> {
+    if prefix.is_relative() {
+        return Err(format!(
+            "prefix must be an absolute path: {}",
+            prefix.display()
+        ));
+    }
+    Ok(())
+}
+
+fn warn_if_prefix_too_long(prefix: &Path, root: &Path, ui: &mut StdUi) -> Result<(), InitError> {
+    let max_len = max_prefix_len();
+    let prefix_str = prefix.to_string_lossy();
+    if prefix_str.len() <= max_len {
+        return Ok(());
+    }
+
+    if cfg!(target_os = "macos") {
+        ui.note(format!(
+            "Prefix \"{}\" ({} chars) exceeds the macOS Mach-O limit of {} characters.",
+            prefix_str,
+            prefix_str.len(),
+            max_len,
+        ))?;
+        ui.info("Path-sensitive packages (e.g. git, curl) will fail to install.")?;
+        ui.info(format!(
+            "Consider a shorter prefix, e.g.: {}",
+            style(format!(
+                "zb --root {} --prefix /opt/zerobrew init",
+                root.display()
+            ))
+            .cyan(),
+        ))?;
+        ui.info("If this came from old shell config, unset ZEROBREW_PREFIX and rerun init.")?;
+    } else {
+        ui.note(format!(
+            "Prefix \"{}\" ({} chars) exceeds the Linux relocation limit of {} characters.",
+            prefix_str,
+            prefix_str.len(),
+            max_len,
+        ))?;
+        ui.info(
+            "Pinned bottles with compiled-in paths (e.g. rpm, openssl@4) cannot be \
+             relocated; they will be built from source if possible.",
+        )?;
+        ui.info(format!(
+            "Consider a shorter prefix, e.g.: {}",
+            style("zb init (default: ~/.zb)").cyan(),
+        ))?;
+    }
+    ui.blank_line()?;
+    Ok(())
+}
+
 pub fn run_init(
     root: &Path,
     prefix: &Path,
@@ -60,30 +126,10 @@ pub fn run_init(
         .map_err(|e| InitError::Message(format!("invalid root path: {e}")))?;
     validate_privileged_path(prefix)
         .map_err(|e| InitError::Message(format!("invalid prefix path: {e}")))?;
+    validate_prefix(prefix).map_err(InitError::Message)?;
 
-    // On macOS, warn early if the chosen prefix is too long for Mach-O patching.
-    if cfg!(target_os = "macos") {
-        let prefix_str = prefix.to_string_lossy();
-        if prefix_str.len() > MAX_PREFIX_LEN_MACOS {
-            ui.note(format!(
-                "Prefix \"{}\" ({} chars) exceeds the macOS Mach-O limit of {} characters.",
-                prefix_str,
-                prefix_str.len(),
-                MAX_PREFIX_LEN_MACOS,
-            ))?;
-            ui.info("Path-sensitive packages (e.g. git, curl) will fail to install.")?;
-            ui.info(format!(
-                "Consider a shorter prefix, e.g.: {}",
-                style(format!(
-                    "zb --root {} --prefix /opt/zerobrew init",
-                    root.display()
-                ))
-                .cyan(),
-            ))?;
-            ui.info("If this came from old shell config, unset ZEROBREW_PREFIX and rerun init.")?;
-            ui.blank_line()?;
-        }
-    }
+    // Warn early if the chosen prefix is too long to relocate bottles into.
+    warn_if_prefix_too_long(prefix, root, ui)?;
 
     ui.heading("Initializing zerobrew...")?;
 
@@ -617,6 +663,21 @@ mod tests {
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    #[test]
+    fn validate_prefix_rejects_relative_paths() {
+        assert_eq!(
+            validate_prefix(Path::new("zb-prefix")),
+            Err("prefix must be an absolute path: zb-prefix".to_string())
+        );
+        assert!(validate_prefix(Path::new("/home/user/.zb")).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_max_prefix_len_matches_linuxbrew_prefix() {
+        assert_eq!(max_prefix_len(), "/home/linuxbrew/.linuxbrew".len());
     }
 
     #[test]

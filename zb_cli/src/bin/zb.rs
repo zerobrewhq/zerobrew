@@ -2,7 +2,7 @@ use console::style;
 use zb_cli::{
     cli::{Cli, Commands},
     commands,
-    init::ensure_init,
+    init::{ensure_init, validate_prefix},
     logging,
     ui::Ui,
     utils::{get_prefix_path, get_root_path},
@@ -41,6 +41,9 @@ async fn run(cli: Cli) -> Result<(), zb_core::Error> {
 
     let root = get_root_path(cli.root);
     let prefix = get_prefix_path(cli.prefix, &root);
+    if let Err(msg) = validate_prefix(&prefix) {
+        return Err(zb_core::Error::InvalidArgument { message: msg });
+    }
 
     if let Commands::Init { no_modify_path } = cli.command {
         return commands::init::execute(&root, &prefix, no_modify_path, &mut ui);

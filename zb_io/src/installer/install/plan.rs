@@ -181,13 +181,15 @@ impl Installer {
 
     /// Select a bottle that can be poured into this prefix.
     ///
-    /// On macOS, bottles pinned to a shorter Cellar than ours (Intel bottles
-    /// built for `/usr/local`) have hardcoded paths that can't be rewritten,
-    /// so they're treated as unavailable and the formula is built from source
-    /// instead, as Homebrew does for a non-default prefix.
+    /// Bottles pinned to a shorter Cellar than ours have hardcoded paths that
+    /// can't be rewritten in place, so they're treated as unavailable and the
+    /// formula is built from source instead, as Homebrew does for a
+    /// non-default prefix. On macOS this covers Intel bottles built for
+    /// `/usr/local`; on Linux it covers bottles built for
+    /// `/home/linuxbrew/.linuxbrew`.
     fn select_pourable_bottle(&self, formula: &Formula) -> Result<SelectedBottle, Error> {
         let bottle = select_bottle(formula)?;
-        if cfg!(target_os = "macos") && !bottle.is_pourable_into(&self.prefix) {
+        if !bottle.is_pourable_into(&self.prefix) {
             warn!(
                 formula = %formula.name,
                 cellar = bottle.cellar.as_deref().unwrap_or_default(),
@@ -1074,8 +1076,7 @@ end
         assert!(matches!(lib.method, zb_core::InstallMethod::Bottle(_)));
     }
 
-    // select_pourable_bottle rejects the bottle in macos.
-    #[cfg(target_os = "macos")]
+    // select_pourable_bottle rejects a bottle pinned to a shorter cellar.
     #[tokio::test]
     async fn unpourable_bottle_plans_build_dependencies() {
         let mock_server = MockServer::start().await;
@@ -1089,6 +1090,42 @@ end
             ],
         )
         .await;
+
+        let plan = installer.plan(&["tool".to_string()]).await.unwrap();
+        assert_source_with_build_dep(&plan, "tool");
+    }
+
+    #[tokio::test]
+    async fn linux_long_prefix_builds_pinned_bottle_from_source() {
+        let mock_server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        for (name, json) in [
+            (
+                "tool",
+                buildable_formula("tool", Some("/home/linuxbrew/.linuxbrew/Cellar")),
+            ),
+            ("pkgconf", bottled_formula("pkgconf", &[])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/formula/{name}.json")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(json))
+                .mount(&mock_server)
+                .await;
+        }
+
+        let root = tmp.path().join("zerobrew");
+        let prefix = tmp.path().join("a-prefix-too-long-for-linuxbrew");
+        fs::create_dir_all(root.join("db")).unwrap();
+        let installer = Installer::new(
+            ApiClient::with_base_url(format!("{}/formula", mock_server.uri())).unwrap(),
+            BlobCache::new(&root.join("cache")).unwrap(),
+            Store::new(&root).unwrap(),
+            Cellar::new(&root).unwrap(),
+            Linker::new(&prefix).unwrap(),
+            Database::open(&root.join("db/zb.sqlite3")).unwrap(),
+            prefix.clone(),
+            root.join("locks"),
+        );
 
         let plan = installer.plan(&["tool".to_string()]).await.unwrap();
         assert_source_with_build_dep(&plan, "tool");
