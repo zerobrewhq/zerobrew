@@ -138,6 +138,24 @@ pub fn suggest_homebrew(formula: &str, error: &zb_core::Error) {
     eprintln!();
 }
 
+pub fn resolve_root_and_prefix(
+    cli_root: Option<PathBuf>,
+    root_from_cli: bool,
+    cli_prefix: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
+    if let Some(prefix) = cli_prefix {
+        if root_from_cli {
+            let root = get_root_path(cli_root);
+            return (root, prefix);
+        }
+        return (prefix.clone(), prefix);
+    }
+
+    let root = get_root_path(cli_root);
+    let prefix = get_prefix_path(None, &root);
+    (root, prefix)
+}
+
 pub fn get_root_path(cli_root: Option<PathBuf>) -> PathBuf {
     if let Some(root) = cli_root {
         return root;
@@ -213,8 +231,40 @@ mod tests {
 
     use super::{
         format_formula_suggestions, get_prefix_path_for_os, normalize_cask_target,
-        normalize_formula_name, suggest_missing_formula_matches,
+        normalize_formula_name, resolve_root_and_prefix, suggest_missing_formula_matches,
     };
+
+    #[test]
+    fn cli_prefix_without_cli_root_implies_root_even_with_env_root() {
+        let env_root = PathBuf::from("/opt/zerobrew");
+        let scratch = PathBuf::from("/tmp/zb-scratch");
+
+        let (root, prefix) = resolve_root_and_prefix(Some(env_root), false, Some(scratch.clone()));
+        assert_eq!(root, scratch);
+        assert_eq!(prefix, scratch);
+    }
+
+    #[test]
+    fn cli_prefix_with_explicit_cli_root_keeps_both_paths() {
+        let explicit_root = PathBuf::from("/tmp/zb-root");
+        let explicit_prefix = PathBuf::from("/tmp/zb-prefix");
+
+        let (root, prefix) = resolve_root_and_prefix(
+            Some(explicit_root.clone()),
+            true,
+            Some(explicit_prefix.clone()),
+        );
+        assert_eq!(root, explicit_root);
+        assert_eq!(prefix, explicit_prefix);
+    }
+
+    #[test]
+    fn no_cli_prefix_uses_resolved_root() {
+        let explicit_root = PathBuf::from("/tmp/zb-root");
+
+        let (root, _) = resolve_root_and_prefix(Some(explicit_root.clone()), true, None);
+        assert_eq!(root, explicit_root);
+    }
 
     #[test]
     fn macos_default_prefix_is_root() {

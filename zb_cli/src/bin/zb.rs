@@ -5,7 +5,7 @@ use zb_cli::{
     init::ensure_init,
     logging,
     ui::Ui,
-    utils::{get_prefix_path, get_root_path},
+    utils::resolve_root_and_prefix,
 };
 use zb_io::create_installer;
 
@@ -39,8 +39,7 @@ async fn run(cli: Cli) -> Result<(), zb_core::Error> {
         return commands::self_update::execute().await;
     }
 
-    let root = get_root_path(cli.root);
-    let prefix = get_prefix_path(cli.prefix, &root);
+    let (root, prefix) = resolve_root_and_prefix(cli.root, cli.root_from_cli, cli.prefix);
 
     if let Commands::Init { no_modify_path } = cli.command {
         return commands::init::execute(&root, &prefix, no_modify_path, &mut ui);
