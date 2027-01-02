@@ -22,6 +22,7 @@ use regex::Regex;
 use tracing::warn;
 use zb_core::Error;
 
+use super::java;
 use super::macho::{self, MachoError, PathKind, UnfitChange};
 use super::text;
 
@@ -46,6 +47,7 @@ pub(crate) struct Relocation {
     prefix: String,
     cellar: String,
     library: String,
+    java_home: Option<String>,
     version_fix: Option<VersionFix>,
 }
 
@@ -83,8 +85,14 @@ impl Relocation {
             library: format!("{prefix}/Library"),
             cellar: cellar_dir.to_string_lossy().into_owned(),
             prefix,
+            java_home: None,
             version_fix,
         }
+    }
+
+    fn with_keg_java_home(mut self, keg_path: &Path) -> Self {
+        self.java_home = java::java_home_for_keg(keg_path, &self.prefix);
+        self
     }
 
     /// The new value of a Mach-O load path, or `None` to keep it.
@@ -120,16 +128,19 @@ impl Relocation {
         (new != path).then_some(new)
     }
 
-    fn text_replacements(&self) -> [(&str, &str); 7] {
-        [
+    fn text_replacements(&self) -> Vec<(&str, &str)> {
+        let mut replacements = vec![
             ("@@HOMEBREW_PREFIX@@", self.prefix.as_str()),
             ("@@HOMEBREW_CELLAR@@", self.cellar.as_str()),
             ("@@HOMEBREW_REPOSITORY@@", self.prefix.as_str()),
             ("@@HOMEBREW_LIBRARY@@", self.library.as_str()),
             ("@@HOMEBREW_PERL@@", "/usr/bin/perl"),
-            ("@@HOMEBREW_JAVA@@", "/usr/bin/java"),
-            (self.build_prefix.as_str(), self.prefix.as_str()),
-        ]
+        ];
+        if let Some(ref java_home) = self.java_home {
+            replacements.push(("@@HOMEBREW_JAVA@@", java_home.as_str()));
+        }
+        replacements.push((self.build_prefix.as_str(), self.prefix.as_str()));
+        replacements
     }
 }
 
@@ -410,7 +421,8 @@ pub fn relocate_keg(
     pkg_version: &str,
     build_prefix: &str,
 ) -> Result<(), Error> {
-    let relocation = Relocation::new(cellar_dir, pkg_name, pkg_version, build_prefix);
+    let relocation = Relocation::new(cellar_dir, pkg_name, pkg_version, build_prefix)
+        .with_keg_java_home(keg_path);
 
     // One walk: strip quarantine from everything, and sort regular files by
     // the first bytes so each is read once below.
@@ -1146,5 +1158,64 @@ echo "Hello from $PREFIX"
         // Harmless on a file without the attribute, and on nothing at all.
         strip_quarantine(&file);
         strip_quarantine(&tmp.path().join("missing"));
+    }
+
+    #[test]
+    fn relocates_homebrew_java_placeholder_from_openjdk_runtime_dependency() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path();
+        let cellar = prefix.join("Cellar");
+        let keg = cellar.join("kafka/4.4.0");
+        fs::create_dir_all(keg.join("bin")).unwrap();
+
+        fs::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"runtime_dependencies":[{"full_name":"openjdk@21","version":"21.0.6"}]}"#,
+        )
+        .unwrap();
+        let wrapper = keg.join("bin/kafka-topics");
+        fs::write(
+            &wrapper,
+            "#!/bin/bash\nJAVA_HOME=\"${JAVA_HOME:-@@HOMEBREW_JAVA@@}\" exec \"@@HOMEBREW_CELLAR@@/kafka/4.4.0/libexec/bin/kafka-topics.sh\" \"$@\"\n",
+        )
+        .unwrap();
+
+        relocate_keg(&keg, &cellar, "kafka", "4.4.0", "/opt/homebrew").unwrap();
+
+        let got = fs::read_to_string(&wrapper).unwrap();
+        let want_java = format!(
+            "{}/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home",
+            prefix.display()
+        );
+        assert!(
+            got.contains(&format!("JAVA_HOME=\"${{JAVA_HOME:-{want_java}}}\"")),
+            "expected JAVA_HOME to point at openjdk@21 JDK home, got:\n{got}"
+        );
+        assert!(
+            !got.contains("/usr/bin/java"),
+            "unexpected /usr/bin/java:\n{got}"
+        );
+    }
+
+    #[test]
+    fn leaves_homebrew_java_placeholder_untouched_without_openjdk_dependency() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path();
+        let cellar = prefix.join("Cellar");
+        let keg = cellar.join("tool/1.0.0");
+        fs::create_dir_all(keg.join("bin")).unwrap();
+
+        fs::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"runtime_dependencies":[{"full_name":"openssl@3","version":"3.4.0"}]}"#,
+        )
+        .unwrap();
+        let wrapper = keg.join("bin/tool");
+        fs::write(&wrapper, "#!/bin/sh\necho @@HOMEBREW_JAVA@@\n").unwrap();
+
+        relocate_keg(&keg, &cellar, "tool", "1.0.0", "/opt/homebrew").unwrap();
+
+        let got = fs::read_to_string(&wrapper).unwrap();
+        assert_eq!(got, "#!/bin/sh\necho @@HOMEBREW_JAVA@@\n");
     }
 }

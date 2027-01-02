@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use tracing::warn;
 use zb_core::Error;
 
-use super::text;
+use super::{java, text};
 
 const LINUX_HOMEBREW_PREFIX: &str = "/home/linuxbrew/.linuxbrew";
 
@@ -393,15 +393,18 @@ fn patch_text_placeholders(keg_path: &Path, prefix_dir: &Path) -> Result<(), Err
     let prefix_str = prefix_dir.to_string_lossy().into_owned();
     let cellar_str = prefix_dir.join("Cellar").to_string_lossy().into_owned();
     let library_str = format!("{prefix_str}/Library");
-    let replacements = [
+    let java_home = java::java_home_for_keg(keg_path, &prefix_str);
+    let mut replacements = vec![
         ("@@HOMEBREW_PREFIX@@", prefix_str.as_str()),
         ("@@HOMEBREW_REPOSITORY@@", prefix_str.as_str()),
         ("@@HOMEBREW_LIBRARY@@", library_str.as_str()),
         (LINUX_HOMEBREW_PREFIX, prefix_str.as_str()),
         ("@@HOMEBREW_CELLAR@@", cellar_str.as_str()),
         ("@@HOMEBREW_PERL@@", "/usr/bin/perl"),
-        ("@@HOMEBREW_JAVA@@", "/usr/bin/java"),
     ];
+    if let Some(ref java_home) = java_home {
+        replacements.push(("@@HOMEBREW_JAVA@@", java_home.as_str()));
+    }
 
     let files: Vec<PathBuf> = walkdir::WalkDir::new(keg_path)
         .follow_links(false)
@@ -536,6 +539,49 @@ mod tests {
         assert!(content.contains(&format!("{}/Library", prefix.to_str().unwrap())));
         assert!(content.contains("/usr/bin/perl"));
         assert!(!content.contains("@@HOMEBREW_"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn patches_java_placeholder_only_when_openjdk_is_a_runtime_dependency() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let keg = prefix.join("Cellar/kafka/4.4.0");
+        fs::create_dir_all(keg.join("bin")).unwrap();
+
+        fs::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"runtime_dependencies":[{"full_name":"openjdk","version":"26.0.1"}]}"#,
+        )
+        .unwrap();
+        let script = keg.join("bin/kafka-topics");
+        fs::write(
+            &script,
+            "#!/bin/bash\nJAVA_HOME=\"${JAVA_HOME:-@@HOMEBREW_JAVA@@}\"\n",
+        )
+        .unwrap();
+
+        patch_placeholders(&keg, &prefix, "kafka", "4.4.0").unwrap();
+
+        let content = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            content,
+            format!(
+                "#!/bin/bash\nJAVA_HOME=\"${{JAVA_HOME:-{}/opt/openjdk/libexec}}\"\n",
+                prefix.display()
+            )
+        );
+
+        let no_java_keg = prefix.join("Cellar/other/1.0.0");
+        fs::create_dir_all(no_java_keg.join("bin")).unwrap();
+        let other_script = no_java_keg.join("bin/other");
+        fs::write(&other_script, "#!/bin/sh\necho @@HOMEBREW_JAVA@@\n").unwrap();
+
+        patch_placeholders(&no_java_keg, &prefix, "other", "1.0.0").unwrap();
+        assert_eq!(
+            fs::read_to_string(&other_script).unwrap(),
+            "#!/bin/sh\necho @@HOMEBREW_JAVA@@\n"
+        );
     }
 
     #[test]
