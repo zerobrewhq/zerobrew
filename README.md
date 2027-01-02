@@ -110,6 +110,7 @@ zb bundle                       # install from Brewfile
 zb bundle install -f myfile     # install from custom file
 zb bundle dump                  # export installed packages to Brewfile
 zb bundle dump -f out --force   # dump to custom file (overwrite)
+zb search python                # find formulas by name or alias
 zb uninstall jq                 # uninstall one package
 zb outdated                     # list packages with newer versions
 zb upgrade                      # upgrade all outdated packages

@@ -147,6 +147,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_search_query() {
+        let cli = Cli::try_parse_from(["zb", "search", "/^jq$/"]).unwrap();
+        let Commands::Search { query } = cli.command else {
+            panic!("expected search command");
+        };
+        assert_eq!(query, "/^jq$/");
+        assert!(Cli::try_parse_from(["zb", "search"]).is_err());
+    }
+
+    #[test]
     fn parses_self_update() {
         let cli = Cli::try_parse_from(["zb", "self-update"]).unwrap();
         assert!(matches!(cli.command, super::Commands::SelfUpdate));
@@ -269,6 +279,11 @@ pub enum Commands {
     Info {
         #[arg(help = "Name of the installed package")]
         formula: String,
+    },
+    /// Search formula names and aliases
+    Search {
+        #[arg(help = "Text to find in formula names and aliases, or /regex/")]
+        query: String,
     },
     /// Run diagnostics and optionally repair issues
     Doctor {

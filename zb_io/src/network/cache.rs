@@ -262,6 +262,18 @@ impl ApiCache {
         Ok(names)
     }
 
+    /// Every name the index knows, each paired with the formula it resolves
+    /// to; a formula's own name is paired with itself.
+    pub fn index_names_with_formulas(&self) -> Result<Vec<(String, String)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, name FROM formulas
+             UNION ALL
+             SELECT alias, name FROM formula_aliases",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     pub fn put(&self, url: &str, entry: &CacheEntry) -> Result<(), rusqlite::Error> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -375,6 +387,17 @@ mod tests {
         assert_eq!(
             cache.index_names().unwrap(),
             ["jq", "pkgconf", "pkg-config", "pkgconfig"]
+        );
+        let mut pairs = cache.index_names_with_formulas().unwrap();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            [
+                ("jq".to_string(), "jq".to_string()),
+                ("pkg-config".to_string(), "pkgconf".to_string()),
+                ("pkgconf".to_string(), "pkgconf".to_string()),
+                ("pkgconfig".to_string(), "pkgconf".to_string()),
+            ]
         );
 
         // A second fill replaces, never merges.

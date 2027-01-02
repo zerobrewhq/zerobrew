@@ -20,6 +20,7 @@ pub use installer::{
 };
 pub use network::{
     ApiCache, ApiClient, DownloadProgressCallback, DownloadRequest, Downloader, ParallelDownloader,
+    SearchQuery,
 };
 pub use path::validate_privileged_path;
 pub use progress::{InstallProgress, ProgressCallback};

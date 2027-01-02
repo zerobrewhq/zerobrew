@@ -1,5 +1,7 @@
 use zb_core::{Error, select_bottle};
 
+use crate::network::SearchQuery;
+
 use super::{Installer, OutdatedPackage};
 
 impl Installer {
@@ -100,6 +102,10 @@ impl Installer {
 
     pub async fn suggest_formulas(&self, query: &str, limit: usize) -> Result<Vec<String>, Error> {
         self.api_client.suggest_formulas(query, limit).await
+    }
+
+    pub async fn search_formulas(&self, query: &SearchQuery) -> Result<Vec<String>, Error> {
+        self.api_client.search_formulas(query).await
     }
 }
 

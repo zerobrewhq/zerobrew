@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::checksum::verify_sha256_bytes;
 use crate::network::cache::{ApiCache, CacheEntry, IndexEntry, IndexMeta};
+use crate::network::search::{SearchQuery, search_formula_names};
 use crate::network::suggest::rank_formula_suggestions;
 use crate::network::tap_formula::{parse_tap_formula_ref, parse_tap_formula_ruby};
 use futures_util::stream::{self, StreamExt};
@@ -563,23 +564,7 @@ impl ApiClient {
                 .index_names()
                 .map_err(Error::store("failed to read the formula index"))?,
             _ => {
-                let response = self
-                    .client
-                    .get(self.index_url())
-                    .send()
-                    .await
-                    .map_err(|e| Error::NetworkFailure {
-                        message: e.to_string(),
-                    })?;
-                if !response.status().is_success() {
-                    return Err(Error::NetworkFailure {
-                        message: format!("bulk formula fetch returned HTTP {}", response.status()),
-                    });
-                }
-                let body = response
-                    .text()
-                    .await
-                    .map_err(Error::network("failed to read bulk formula response body"))?;
+                let body = self.fetch_bulk_formulas().await?;
                 index_entries(&body)?
                     .into_iter()
                     .flat_map(|entry| std::iter::once(entry.name).chain(entry.aliases))
@@ -591,6 +576,51 @@ impl ApiClient {
             *cached = Some(Arc::clone(&candidates));
         }
         Ok(candidates)
+    }
+
+    /// Formulas whose name or one of whose aliases matches `query`, each
+    /// listed once by its own name, in `brew search` order. Searches the
+    /// index, or the bulk API file when there is no cache to index into.
+    pub async fn search_formulas(&self, query: &SearchQuery) -> Result<Vec<String>, Error> {
+        let names = match &self.cache {
+            Some(cache) if self.ensure_index().await => cache
+                .index_names_with_formulas()
+                .map_err(Error::store("failed to read the formula index"))?,
+            _ => {
+                let body = self.fetch_bulk_formulas().await?;
+                index_entries(&body)?
+                    .into_iter()
+                    .flat_map(|entry| {
+                        let IndexEntry { name, aliases, .. } = entry;
+                        let own = (name.clone(), name.clone());
+                        std::iter::once(own)
+                            .chain(aliases.into_iter().map(move |alias| (alias, name.clone())))
+                    })
+                    .collect()
+            }
+        };
+        Ok(search_formula_names(query, names))
+    }
+
+    /// The bulk API file, fetched without the index.
+    async fn fetch_bulk_formulas(&self) -> Result<String, Error> {
+        let response = self
+            .client
+            .get(self.index_url())
+            .send()
+            .await
+            .map_err(|e| Error::NetworkFailure {
+                message: e.to_string(),
+            })?;
+        if !response.status().is_success() {
+            return Err(Error::NetworkFailure {
+                message: format!("bulk formula fetch returned HTTP {}", response.status()),
+            });
+        }
+        response
+            .text()
+            .await
+            .map_err(Error::network("failed to read bulk formula response body"))
     }
 
     pub async fn get_cask(&self, token: &str) -> Result<serde_json::Value, Error> {
@@ -1274,6 +1304,76 @@ end
             .unwrap();
 
         assert!(suggestions.is_empty());
+    }
+
+    const SEARCH_BULK: &str = r#"[
+        {"name":"python@3.14","aliases":["python","python3"],"oldnames":[]},
+        {"name":"python@3.10"},
+        {"name":"pypy"},
+        {"name":"jq"}
+    ]"#;
+
+    #[tokio::test]
+    async fn search_formulas_matches_names_and_aliases_from_bulk_file() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/formula.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SEARCH_BULK))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = ApiClient::with_base_url(format!("{}/formula", mock_server.uri())).unwrap();
+        let query = SearchQuery::parse("python").unwrap();
+
+        assert_eq!(
+            client.search_formulas(&query).await.unwrap(),
+            ["python@3.10", "python@3.14"]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_formulas_uses_the_index_when_cached() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/formula.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SEARCH_BULK))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = indexed_client(&mock_server, ApiCache::in_memory().unwrap());
+
+        let by_alias = SearchQuery::parse("PYTHON3").unwrap();
+        assert_eq!(
+            client.search_formulas(&by_alias).await.unwrap(),
+            ["python@3.14"]
+        );
+        let by_regex = SearchQuery::parse("/^p/").unwrap();
+        assert_eq!(
+            client.search_formulas(&by_regex).await.unwrap(),
+            ["pypy", "python@3.10", "python@3.14"]
+        );
+        let none = SearchQuery::parse("ripgrep").unwrap();
+        assert!(client.search_formulas(&none).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_formulas_reports_a_failed_bulk_fetch() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/formula.json"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&mock_server)
+            .await;
+
+        let client = ApiClient::with_base_url(format!("{}/formula", mock_server.uri())).unwrap();
+        let query = SearchQuery::parse("jq").unwrap();
+
+        assert!(matches!(
+            client.search_formulas(&query).await,
+            Err(Error::NetworkFailure { .. })
+        ));
     }
 
     fn bulk(entries: &[&str]) -> String {
