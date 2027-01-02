@@ -21,6 +21,7 @@ pub fn find_ca_bundle(prefix: &Path, db: &Database) -> Option<PathBuf> {
 
 pub fn find_ca_bundle_from_prefix(prefix: &Path) -> Option<PathBuf> {
     let candidates = [
+        prefix.join("etc/ca-certificates/cert.pem"),
         prefix.join("opt/ca-certificates/share/ca-certificates/cacert.pem"),
         prefix.join("etc/ca-certificates/cacert.pem"),
         prefix.join("etc/openssl/cert.pem"),
@@ -57,6 +58,21 @@ mod tests {
         let found = find_ca_bundle_from_prefix(&prefix);
         assert!(found.is_some());
         assert!(found.unwrap().ends_with("cacert.pem"));
+    }
+
+    #[test]
+    fn prefers_merged_ca_bundle_over_cacert() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let mozilla_path = prefix.join("opt/ca-certificates/share/ca-certificates");
+        let merged_path = prefix.join("etc/ca-certificates");
+        fs::create_dir_all(&mozilla_path).unwrap();
+        fs::create_dir_all(&merged_path).unwrap();
+        fs::write(mozilla_path.join("cacert.pem"), b"mozilla").unwrap();
+        fs::write(merged_path.join("cert.pem"), b"merged").unwrap();
+
+        let found = find_ca_bundle_from_prefix(&prefix).unwrap();
+        assert_eq!(found, merged_path.join("cert.pem"));
     }
 
     #[test]
