@@ -49,6 +49,11 @@ FORMULA_VERSION = ENV.fetch("ZEROBREW_FORMULA_VERSION")
 FORMULA_FILE = ENV.fetch("ZEROBREW_FORMULA_FILE")
 INSTALLED_DEPS = JSON.parse(ENV.fetch("ZEROBREW_INSTALLED_DEPS", "{}"))
 
+# The executor starts the shim in the formula's source root. Capture it now,
+# before the formula loads: buildpath must stay that directory even inside
+# `cd` blocks and `resource(...).stage`, which chdir elsewhere.
+ZEROBREW_BUILDPATH = Pathname.new(Dir.pwd)
+
 module OS
   def self.mac?
     RUBY_PLATFORM.include?("darwin")
@@ -96,6 +101,22 @@ module Hardware
     def self.is_64_bit?
       true
     end
+
+    # Homebrew Hardware::CPU.arch_64_bit and .arch (hardware.rb). The shim
+    # only runs on 64-bit hosts, so arch is always the 64-bit name.
+    def self.arch_64_bit
+      if arm?
+        :arm64
+      elsif intel?
+        :x86_64
+      else
+        :dunno
+      end
+    end
+
+    def self.arch
+      arch_64_bit
+    end
   end
 end
 
@@ -130,6 +151,23 @@ module Kernel
     ensure
       ENV.update(old_values)
     end
+  end
+
+  # Homebrew Utils::Shell.which (utils/shell.rb), exposed as Kernel#which
+  # (extend/kernel.rb). Returns the first executable file named cmd in the
+  # PATH entries as a Pathname, or nil. path can be a PATH-style string or
+  # an array of entries.
+  def which(cmd, path = ENV.fetch("PATH", ""))
+    entries = Array(path).flat_map { |entry| entry.to_s.split(File::PATH_SEPARATOR) }
+    entries.reject(&:empty?).uniq.each do |entry|
+      begin
+        executable = File.expand_path(cmd.to_s, entry)
+      rescue ArgumentError
+        next
+      end
+      return Pathname.new(executable) if File.file?(executable) && File.executable?(executable)
+    end
+    nil
   end
 end
 
@@ -178,6 +216,26 @@ module Homebrew
     def prepend_create_path(key, path)
       FileUtils.mkdir_p(path.to_s)
       prepend(key, path, ":")
+    end
+
+    # Homebrew extend/ENV.rb compiler accessors. build_env does not set CC,
+    # so cc falls back to the system compiler driver; the flag accessors
+    # return "" when unset so formulas can split/interpolate them safely.
+    def cc
+      value = self["CC"]
+      value.nil? || value.empty? ? "cc" : value
+    end
+
+    def cflags
+      self["CFLAGS"] || ""
+    end
+
+    def cppflags
+      self["CPPFLAGS"] || ""
+    end
+
+    def ldflags
+      self["LDFLAGS"] || ""
     end
   end
 end
@@ -269,9 +327,53 @@ class BuildOptions
   def stable?; true; end
   def with?(name); false; end
   def without?(name); true; end
+  # Homebrew BuildOptions#bottle?: true only for --build-bottle, which
+  # zerobrew never passes.
+  def bottle?; false; end
 end
 
 class Pathname
+  # Homebrew extend/pathname.rb: lets formulas pass a Pathname where Ruby
+  # wants a String, e.g. ENV["PERL"] = formula_opt_bin("perl")/"perl".
+  alias to_str to_s
+
+  # Homebrew extend/pathname.rb InstallRenamed, extended onto etc and
+  # pkgetc: installing a config file the user already has, with different
+  # contents, writes "<name>.default" instead of overwriting theirs. An
+  # identical existing file is installed as usual, with no .default.
+  module InstallRenamed
+    def install(*sources)
+      sources.flatten.each do |src|
+        if src.is_a?(Hash)
+          src.each { |from, to| install_renamed(from, to) }
+        else
+          src = Pathname.new(src) unless src.is_a?(Pathname)
+          install_renamed(src, src.basename)
+        end
+      end
+    end
+
+    private
+
+    def install_renamed(from, to)
+      from = Pathname.new(from) unless from.is_a?(Pathname)
+      destination = self + to.to_s
+      if from.directory?
+        FileUtils.mkdir_p(destination.to_s)
+        Dir.children(from.to_s).each do |child|
+          destination.extend(InstallRenamed).install(from + child)
+        end
+        return
+      end
+      if destination.file? && from.file? &&
+         !FileUtils.identical?(from.to_s, destination.to_s)
+        destination = Pathname.new("#{destination}.default")
+      end
+      FileUtils.mkdir_p(destination.dirname.to_s)
+      FileUtils.cp(from.to_s, destination.to_s)
+    end
+  end
+
   def install(*sources)
     sources.flatten.each do |src|
       if src.is_a?(Hash)
@@ -324,6 +426,11 @@ class Pathname
 end
 
 class Formula
+  # Homebrew's Formula includes FileUtils (formula.rb), so install blocks can
+  # call touch, rm_r, mkdir_p and friends bare. Methods defined below, such
+  # as cd and mv, take precedence over the FileUtils ones.
+  include FileUtils
+
   class << self
     attr_accessor :formula_name, :formula_version
 
@@ -411,6 +518,13 @@ class Formula
     end
   end
 
+  # Homebrew's Formula includes OnSystem::MacOSAndLinux, so install blocks
+  # and helper methods can branch on the host too, not only the class body.
+  def on_macos(&block); yield if OS.mac?; end
+  def on_linux(&block); yield if OS.linux?; end
+  def on_arm(&block); yield if Hardware::CPU.arm?; end
+  def on_intel(&block); yield if Hardware::CPU.intel?; end
+
   def name; self.class.formula_name; end
   def version; FormulaVersion.new(self.class.formula_version); end
   def build; BuildOptions.new; end
@@ -448,6 +562,17 @@ class Formula
   def opt_share; opt_prefix + "share"; end
   def opt_pkgshare; opt_prefix + "share" + name; end
 
+  # Homebrew Utils::Path::FormulaHelpers (utils/path.rb), included into
+  # Formula: the opt paths of another formula, by name. A tap prefix such as
+  # "homebrew/core/perl" is dropped, like Utils.name_from_full_name.
+  def formula_opt_prefix(formula_name)
+    Pathname.new(ZEROBREW_PREFIX) + "opt" + formula_name.to_s.split("/").last
+  end
+  def formula_opt_bin(formula_name); formula_opt_prefix(formula_name) + "bin"; end
+  def formula_opt_lib(formula_name); formula_opt_prefix(formula_name) + "lib"; end
+  def formula_opt_libexec(formula_name); formula_opt_prefix(formula_name) + "libexec"; end
+  def formula_opt_include(formula_name); formula_opt_prefix(formula_name) + "include"; end
+
   def bash_completion; prefix + "etc" + "bash_completion.d"; end
   def zsh_completion; share + "zsh" + "site-functions"; end
   def fish_completion; share + "fish" + "vendor_completions.d"; end
@@ -460,16 +585,26 @@ class Formula
     StagedResource.new(res_info[:url], res_info[:sha256])
   end
 
+  # Homebrew Formula#etc is extended with InstallRenamed, so installing a
+  # config file never overwrites a different one the user already has.
   def etc
-    Pathname.new(ZEROBREW_PREFIX) + "etc"
+    (Pathname.new(ZEROBREW_PREFIX) + "etc").extend(Pathname::InstallRenamed)
+  end
+
+  # Homebrew Formula#pkgetc: etc with the formula name, e.g. etc/openssl@3,
+  # likewise extended with InstallRenamed (Pathname#+ drops the extension).
+  def pkgetc
+    (etc + name).extend(Pathname::InstallRenamed)
   end
 
   def var
     Pathname.new(ZEROBREW_PREFIX) + "var"
   end
 
+  # Homebrew Formula#buildpath: the formula's build directory, fixed for
+  # the whole install, not wherever the formula has chdir'd to.
   def buildpath
-    Pathname.new(Dir.pwd)
+    ZEROBREW_BUILDPATH
   end
 
   def testpath
@@ -580,6 +715,15 @@ class Formula
     dir = dir.respond_to?(:to_path) ? dir.to_path : dir.to_s
     puts "==> cd #{dir}"
     block_given? ? Dir.chdir(dir, &block) : Dir.chdir(dir)
+  end
+
+  # Homebrew Formula#mkdir overrides FileUtils.mkdir (which silently
+  # ignores a block): create the directory, parents included, and chdir
+  # into it for the block when one is given.
+  def mkdir(name, &block)
+    path = name.is_a?(Pathname) ? name : Pathname.new(name)
+    FileUtils.mkdir_p(path.to_s)
+    cd(path, &block) if block_given?
   end
 
   def mv(*sources, **options)
